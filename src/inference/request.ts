@@ -2,7 +2,7 @@ import { FIXED_ENDPOINTS } from "../config";
 import { failure } from "../errors";
 import type { ChatCompletionRequest, ChatMessage, ChatTool } from "../types";
 import type { SignatureStore, ToolContinuationState } from "./tools";
-import { conversationKeyForMessages } from "./tools";
+import { signatureConversationKey } from "./tools";
 
 export interface BuildRequestInput {
   request: ChatCompletionRequest;
@@ -14,6 +14,7 @@ export interface BuildRequestInput {
   signatures?: SignatureStore;
   continuation?: ToolContinuationState;
   now?: number;
+  sessionKey?: string;
 }
 
 export interface UpstreamGenerateRequest {
@@ -67,11 +68,25 @@ function validateContentBlocks(content: unknown, role: string): void {
   badRequest("消息内容类型无效 invalid message content type");
 }
 
+const JSON_SCHEMA_TYPES = new Set(["object", "array", "string", "number", "integer", "boolean", "null"]);
+
+function validateSchemaType(type: unknown): void {
+  if (typeof type === "string") {
+    if (!JSON_SCHEMA_TYPES.has(type)) badRequest("schema type 无效 invalid schema", "invalid_tool");
+    return;
+  }
+  if (Array.isArray(type)) {
+    if (type.length === 0 || type.some((item) => typeof item !== "string" || !JSON_SCHEMA_TYPES.has(item))) {
+      badRequest("schema type 无效 invalid schema", "invalid_tool");
+    }
+    return;
+  }
+  badRequest("schema type 无效 invalid schema", "invalid_tool");
+}
+
 function validateSchema(schema: unknown): void {
   if (!isPlainObject(schema)) badRequest("工具参数 schema 无效 invalid tool schema", "invalid_tool");
-  if (schema.type !== undefined && typeof schema.type !== "string") {
-    badRequest("schema type 无效 invalid schema", "invalid_tool");
-  }
+  if (schema.type !== undefined) validateSchemaType(schema.type);
   if (schema.properties !== undefined) {
     if (!isPlainObject(schema.properties)) badRequest("schema properties 无效 invalid schema", "invalid_tool");
     for (const property of Object.values(schema.properties)) validateSchema(property);
@@ -332,7 +347,7 @@ export function buildGenerateRequest(input: BuildRequestInput): UpstreamGenerate
       const text = contentText(message.content);
       if (text.length > 0) parts.push({ text });
       const toolCalls = Array.isArray(message.tool_calls) ? message.tool_calls : [];
-      const conversationKey = conversationKeyForMessages(request.messages, messageIndex);
+      const conversationKey = signatureConversationKey(input.sessionKey, request.messages, messageIndex);
       for (const rawCall of toolCalls) {
         const id = rawCall.id;
         if (typeof id !== "string" || id.length === 0) badRequest("工具调用缺少 ID invalid tool call id", "invalid_tool");

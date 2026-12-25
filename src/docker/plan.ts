@@ -8,6 +8,8 @@ export interface DockerSmokePlanOptions {
 }
 
 export const DEFAULT_MAGPIE_IMAGE = "ghcr.io/yetone/magpie:0.1.7582";
+export const MAGPIE_HEALTH_URL = "http://127.0.0.1:3425/";
+export const MAGPIE_BUN_PATH = "/config/magpie/runtimes/bun/1.5.0/magpie-bun";
 
 export function createDockerSmokePlan(options: DockerSmokePlanOptions = {}): DockerSmokePlan {
   return {
@@ -22,16 +24,16 @@ export function createDockerSmokePlan(options: DockerSmokePlanOptions = {}): Doc
       target: "/config",
     },
     runAsUid: 65532,
-    healthCheckUrl: options.healthCheckUrl ?? "http://127.0.0.1:3425/magpie/healthcheck",
+    healthCheckUrl: options.healthCheckUrl ?? MAGPIE_HEALTH_URL,
     steps: [
       { id: "load", description: "以非 root UID 65532 启动固定镜像并只读挂载插件，确认 OmniGravity 加载", expect: "日志出现 OmniGravity loaded" },
-      { id: "health", description: "检查容器健康端点", expect: "HTTP 200 且 ok=true" },
-      { id: "login", description: "在隔离环境中用模拟上游完成回环授权回填", expect: "模拟身份与受保护凭据保存成功" },
-      { id: "models", description: "读取模拟账号级模型目录", expect: "返回该账号的模型列表" },
-      { id: "quota", description: "读取模拟分组额度", expect: "返回套餐、分组与窗口" },
-      { id: "json", description: "发起一次 JSON 推理请求", expect: "返回 assistant 正文与 stop" },
-      { id: "sse", description: "发起一次 SSE 推理请求", expect: "增量输出并以 [DONE] 结束" },
-      { id: "tools", description: "执行两轮工具调用续接", expect: "返回 tool_calls 并接受 functionResponse" },
+      { id: "health", description: "检查宿主健康端点", expect: "HTTP 200 且 magpie.ok=true" },
+      { id: "login", description: "通过宿主插件登录命令完成模拟授权", expect: "退出码为 0" },
+      { id: "models", description: "通过宿主模型命令读取账号级模型", expect: "返回 omnigravity 模型" },
+      { id: "quota", description: "通过宿主额度命令读取分组额度", expect: "返回套餐与窗口" },
+      { id: "json", description: "通过 Chat Completions 入口发起一次 JSON 推理", expect: "返回 assistant 正文与 stop" },
+      { id: "sse", description: "通过 Chat Completions 入口发起一次流式推理", expect: "增量输出并以 [DONE] 结束" },
+      { id: "tools", description: "通过 Chat Completions 入口执行两轮工具调用续接", expect: "首轮 tool_calls，次轮 stop" },
     ],
     forbidden: [
       "不调用 agy CLI/TUI 或任何本地代理",

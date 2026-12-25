@@ -23,11 +23,25 @@ function deepEqual(left: unknown, right: unknown): boolean {
   return leftKeys.every((key, index) => key === rightKeys[index] && deepEqual(leftRecord[key], rightRecord[key]));
 }
 
-function containsSubject(value: unknown, expected: string): boolean {
-  if (typeof value === "string") return value === expected;
-  if (Array.isArray(value)) return value.some((item) => containsSubject(item, expected));
-  if (value && typeof value === "object") {
-    return Object.values(value as Record<string, unknown>).some((item) => containsSubject(item, expected));
+function omnigravityEntries(authJson: unknown): unknown[] {
+  if (!authJson || typeof authJson !== "object" || Array.isArray(authJson)) return [];
+  const record = authJson as Record<string, unknown>;
+  const out: unknown[] = [];
+  for (const [key, value] of Object.entries(record)) {
+    if (key === "omnigravity" || key.startsWith("omnigravity#")) {
+      out.push(value);
+    }
+  }
+  if (record.omnigravity && typeof record.omnigravity === "object" && !Array.isArray(record.omnigravity)) {
+    out.push(...Object.values(record.omnigravity as Record<string, unknown>));
+  }
+  return out;
+}
+
+function identityMatches(authJson: unknown, expected: string): boolean {
+  for (const entry of omnigravityEntries(authJson)) {
+    if (!entry || typeof entry !== "object" || Array.isArray(entry)) continue;
+    if ((entry as Record<string, unknown>).subject === expected) return true;
   }
   return false;
 }
@@ -51,14 +65,15 @@ export async function runContainerRebuildCheck(
     { source: options.volumeName, target: "/config", readOnly: false },
   ];
 
-  const first = await adapter.runContainer({ image: options.image, mounts, privileged: false });
+  const first = await adapter.runContainer({ image: options.image, mounts, privileged: false, user: "65532:65532" });
   await first.stop();
   await adapter.removeContainer(first.id);
 
-  const second = await adapter.runContainer({ image: options.image, mounts, privileged: false });
+  const second = await adapter.runContainer({ image: options.image, mounts, privileged: false, user: "65532:65532" });
   try {
     const volumeResult = await second.exec(["ls", "-ld", "/config"]);
-    const volumeOk = volumeResult.code === 0;
+    const writableResult = await second.exec(["test", "-w", "/config/magpie"]);
+    const volumeOk = volumeResult.code === 0 && writableResult.code === 0;
     checks.push({ name: "volume-persisted", ok: volumeOk });
 
     const settingsResult = await second.exec(["cat", "/config/magpie/settings.json"]);
@@ -74,23 +89,28 @@ export async function runContainerRebuildCheck(
     const identityRestored =
       identityResult.code === 0 &&
       identityJson !== undefined &&
-      (options.expectedIdentity === undefined || containsSubject(identityJson, options.expectedIdentity));
+      (options.expectedIdentity === undefined || identityMatches(identityJson, options.expectedIdentity));
     checks.push({ name: "identity-restored", ok: identityRestored });
 
-    const refreshProbe = await adapter.probeHttp("http://127.0.0.1:3425/magpie/refresh");
-    let refreshBody: Record<string, unknown> | undefined;
-    if (refreshProbe.body) {
-      const parsed = parseJson(refreshProbe.body);
-      if (parsed && typeof parsed === "object") refreshBody = parsed as Record<string, unknown>;
-    }
-    const refreshWorked = refreshProbe.status === 200 && refreshBody?.refreshed === true;
+    const refreshResult = await second.exec(["/magpie", "provider", "refresh", "omnigravity"]);
+    const refreshWorked = refreshResult.code === 0 && refreshResult.stdout.includes("refreshed");
     checks.push({ name: "refresh-worked", ok: refreshWorked });
 
-    const inferenceProbe = await adapter.probeHttp("http://127.0.0.1:3425/magpie/chat");
+    const inferenceProbe = await adapter.probeHttp("http://127.0.0.1:3425/v1/chat/completions", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        model: "omnigravity/gemini-helium-high",
+        messages: [{ role: "user", content: "rebuild check" }],
+        stream: false,
+      }),
+    });
     let inferenceBody: Record<string, unknown> | undefined;
     if (inferenceProbe.body) {
       const parsed = parseJson(inferenceProbe.body);
-      if (parsed && typeof parsed === "object") inferenceBody = parsed as Record<string, unknown>;
+      if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+        inferenceBody = parsed as Record<string, unknown>;
+      }
     }
     const choices = Array.isArray(inferenceBody?.choices) ? inferenceBody?.choices : [];
     const inferenceWorked = inferenceProbe.status === 200 && choices.length > 0;

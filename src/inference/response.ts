@@ -386,18 +386,17 @@ export function createResponseAssembler(options: ResponseAssemblerOptions): Resp
         delta.tool_calls = newCalls.map((item) => ({ ...item.call, index: item.index }));
       }
       emittedAny = true;
+      const choice: Record<string, unknown> = {
+        index: 0,
+        delta,
+        ...(shouldEmitFinish ? { finish_reason: finishMapped ?? null } : {}),
+      };
       const chunk: Record<string, unknown> = {
         id,
         object: "chat.completion.chunk",
         created,
         model: options.model,
-        choices: [
-          {
-            index: 0,
-            delta,
-            finish_reason: shouldEmitFinish ? finishMapped ?? null : null,
-          },
-        ],
+        choices: [choice],
       };
       if (usageInFrame && usage) chunk.usage = usage;
       return chunk;

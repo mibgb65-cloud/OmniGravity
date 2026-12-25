@@ -88,6 +88,7 @@ export interface AuthCallbackSuccess {
   authVersion: string;
   scopes?: string[];
   accountId?: string;
+  refresh?: string;
 }
 
 export interface AuthCallbackFailure {

@@ -42,6 +42,9 @@ interface StoredSignature {
   conversationKey?: string;
 }
 
+const MAX_SIGNATURES = 256;
+const WILDCARD_CONVERSATION = "*";
+
 function canonicalize(value: unknown): string {
   if (value === null || typeof value !== "object") return JSON.stringify(value);
   if (Array.isArray(value)) return `[${value.map((item) => canonicalize(item)).join(",")}]`;
@@ -58,8 +61,8 @@ function safeParseArgs(argumentsText: string): unknown {
   }
 }
 
-function entryKey(accountKey: string, model: string, id: string): string {
-  return `${accountKey}\u0000${model}\u0000${id}`;
+function entryKey(accountKey: string, model: string, conversationKey: string | undefined, id: string): string {
+  return `${accountKey}\u0000${model}\u0000${conversationKey ?? WILDCARD_CONVERSATION}\u0000${id}`;
 }
 
 function messageForKey(message: unknown): unknown {
@@ -79,12 +82,21 @@ export function conversationKeyForMessages(messages: unknown[], beforeIndex = me
   return canonicalize(slice);
 }
 
+export function signatureConversationKey(
+  sessionKey: string | undefined,
+  messages: unknown[],
+  beforeIndex = messages.length,
+): string {
+  return `${sessionKey ?? ""}\u0001${conversationKeyForMessages(messages, beforeIndex)}`;
+}
+
 export class SignatureStore {
   private readonly entries = new Map<string, StoredSignature>();
+  private latestNow: number | undefined;
 
   constructor(initial?: SignatureSeed[]) {
     for (const seed of initial ?? []) {
-      this.entries.set(entryKey(seed.accountKey, seed.model, seed.id), {
+      this.entries.set(entryKey(seed.accountKey, seed.model, seed.conversationKey, seed.id), {
         accountKey: seed.accountKey,
         model: seed.model,
         id: seed.id,
@@ -102,7 +114,9 @@ export class SignatureStore {
       if (!call || typeof call.signature !== "string" || call.signature.length === 0) continue;
       if (!call.id || !call.name) continue;
       const args = call.args !== undefined ? call.args : safeParseArgs(call.arguments);
-      this.entries.set(entryKey(accountKey, model, call.id), {
+      const key = entryKey(accountKey, model, options.conversationKey, call.id);
+      this.entries.delete(key);
+      this.entries.set(key, {
         accountKey,
         model,
         id: call.id,
@@ -112,7 +126,17 @@ export class SignatureStore {
         ...(options.expiresAt !== undefined ? { expiresAt: options.expiresAt } : {}),
         ...(options.conversationKey !== undefined ? { conversationKey: options.conversationKey } : {}),
       });
+      while (this.entries.size > MAX_SIGNATURES) {
+        const oldest = this.entries.keys().next();
+        if (oldest.done) break;
+        this.entries.delete(oldest.value);
+      }
     }
+  }
+
+  private noteNow(now: number | undefined): void {
+    if (now === undefined) return;
+    this.latestNow = this.latestNow === undefined ? now : Math.max(this.latestNow, now);
   }
 
   resolve(
@@ -122,15 +146,18 @@ export class SignatureStore {
     now?: number,
     conversationKey?: string,
   ): string | undefined {
-    const entry = this.entries.get(entryKey(accountKey, model, call.id));
+    this.noteNow(now);
+    let entry: StoredSignature | undefined;
+    if (conversationKey !== undefined) {
+      entry = this.entries.get(entryKey(accountKey, model, conversationKey, call.id));
+      if (!entry) {
+        entry = this.entries.get(entryKey(accountKey, model, undefined, call.id));
+      }
+    } else {
+      entry = this.entries.get(entryKey(accountKey, model, undefined, call.id));
+    }
     if (!entry) return undefined;
     if (entry.name !== call.name) return undefined;
-    if (entry.conversationKey !== undefined && conversationKey !== undefined && entry.conversationKey !== conversationKey) {
-      return undefined;
-    }
-    if (entry.conversationKey !== undefined && conversationKey === undefined) {
-      return undefined;
-    }
     if (entry.expiresAt !== undefined) {
       const reference = now ?? Date.now();
       if (entry.expiresAt <= reference) return undefined;
@@ -159,13 +186,20 @@ export class SignatureStore {
   }
 
   snapshot(): unknown {
+    if (this.latestNow !== undefined) {
+      for (const [key, entry] of Array.from(this.entries.entries())) {
+        if (entry.expiresAt !== undefined && entry.expiresAt <= this.latestNow) {
+          this.entries.delete(key);
+        }
+      }
+    }
     return Array.from(this.entries.values()).map((entry) => ({
       accountKey: entry.accountKey,
       model: entry.model,
       id: entry.id,
       name: entry.name,
       ...(entry.expiresAt !== undefined ? { expiresAt: entry.expiresAt } : {}),
-      ...(entry.conversationKey !== undefined ? { hasConversation: true } : {}),
+      ...(entry.conversationKey !== undefined ? { conversationKey: entry.conversationKey } : {}),
     }));
   }
 }
@@ -188,7 +222,7 @@ export function prepareToolContinuation(input: {
     if (!rawMessage || typeof rawMessage !== "object") continue;
     const message = rawMessage as Record<string, unknown>;
     if (message.role === "assistant" && Array.isArray(message.tool_calls)) {
-      const conversationKey = conversationKeyForMessages(input.messages, index);
+      const conversationKey = signatureConversationKey(undefined, input.messages, index);
       for (const rawCall of message.tool_calls) {
         if (!rawCall || typeof rawCall !== "object") {
           throw failure("invalid_request", 400, "工具调用无效 invalid tool call");
@@ -206,7 +240,13 @@ export function prepareToolContinuation(input: {
         if (args === undefined || typeof args !== "object" || args === null || Array.isArray(args)) {
           throw failure("invalid_request", 400, "工具调用参数无效 invalid tool arguments");
         }
-        const signature = input.signatures.resolve(input.accountKey, input.model, { id, name, arguments: argumentsText, args }, undefined, conversationKey);
+        const signature = input.signatures.resolve(
+          input.accountKey,
+          input.model,
+          { id, name, arguments: argumentsText, args },
+          undefined,
+          conversationKey,
+        );
         calls.push({ id, name, arguments: argumentsText, args, ...(signature ? { signature } : {}) });
       }
     }

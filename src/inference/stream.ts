@@ -1,4 +1,4 @@
-import { failure } from "../errors";
+import { failure, isPluginError } from "../errors";
 import { createResponseAssembler, parseGenerateResponse } from "./response";
 
 export interface TransformSseOptions {
@@ -276,54 +276,92 @@ export async function preflightUpstreamSse(
   let doneSeen = false;
   let failureError: unknown;
   let readError: unknown;
+  let timedOut = false;
+  let rejectDeadline: ((reason: unknown) => void) | undefined;
+  const deadline = new Promise<never>((_, reject) => {
+    rejectDeadline = reject;
+  });
+  deadline.catch(() => undefined);
+  const timeoutMs = options.timeoutMs !== undefined && options.timeoutMs > 0 ? options.timeoutMs : 0;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  if (timeoutMs > 0) {
+    timer = setTimeout(() => {
+      timedOut = true;
+      rejectDeadline?.(new DOMException("The operation timed out", "TimeoutError"));
+    }, timeoutMs);
+  }
+  const onAbort = () => rejectDeadline?.(new DOMException("The operation was aborted", "AbortError"));
+  if (options.signal) {
+    if (options.signal.aborted) onAbort();
+    else options.signal.addEventListener("abort", onAbort, { once: true });
+  }
   try {
-    for (let index = 0; index < 64; index += 1) {
+    for (;;) {
       const readPromise: Promise<StreamReadResult> = reader.read();
-      let result: { kind: "timeout" } | { kind: "read"; value: StreamReadResult };
+      let result: StreamReadResult;
       try {
-        result = await Promise.race([
-          readPromise.then((value) => ({ kind: "read" as const, value })),
-          new Promise<{ kind: "timeout" }>((resolve) => {
-            setTimeout(() => resolve({ kind: "timeout" }), 0);
-          }),
-        ]);
+        result = await Promise.race([readPromise, deadline]);
       } catch (error) {
-        readError = error;
+        if (timedOut) {
+          failureError = failure("upstream_timeout", 504, "上游流超时 upstream stream timed out", {
+            category: "upstream",
+          });
+        } else if (options.signal?.aborted) {
+          failureError = failure("cancelled", 499, "请求已取消 request cancelled", { category: "cancelled" });
+        } else {
+          readError = error;
+        }
         break;
       }
-      if (result.kind === "timeout") {
-        pendingRead = readPromise;
-        break;
-      }
-      const { value, done } = result.value;
+      const { value, done } = result;
       if (done) {
-        processor.end();
+        try {
+          processor.end();
+        } catch (error) {
+          failureError = error;
+        }
         doneSeen = true;
         break;
       }
       if (value) {
         chunks.push(value);
-        const outputs = processor.pushBytes(value);
-        if (processor.doneSeen) {
-          processor.end();
-          doneSeen = true;
+        try {
+          const outputs = processor.pushBytes(value);
+          if (processor.doneSeen) {
+            try {
+              processor.end();
+            } catch (error) {
+              failureError = error;
+            }
+            doneSeen = true;
+            break;
+          }
+          if (outputs.length > 0) break;
+        } catch (error) {
+          failureError = error;
           break;
         }
-        if (outputs.length > 0) break;
       }
     }
-  } catch (error) {
-    failureError = error;
+  } finally {
+    if (timer !== undefined) clearTimeout(timer);
+    options.signal?.removeEventListener("abort", onAbort);
   }
   if (failureError) {
     await reader.cancel().catch(() => undefined);
-    const record = failureError as { status?: number; code?: string; message?: string };
+    if (isPluginError(failureError)) {
+      return {
+        error: { status: failureError.status, code: failureError.code, message: failureError.message },
+      };
+    }
     return {
-      error: {
-        status: record?.status ?? 502,
-        code: record?.code ?? "invalid_upstream_response",
-        message: record?.message ?? "上游响应无效 invalid upstream response",
-      },
+      error: { status: 502, code: "invalid_upstream_response", message: "上游响应无效 invalid upstream response" },
+    };
+  }
+  if (readError) {
+    await reader.cancel().catch(() => undefined);
+    return {
+      error: { status: 502, code: "upstream_stream_error", message: "上游流读取失败 upstream stream read failed" },
     };
   }
   const replay = new ReadableStream<Uint8Array>({
@@ -473,12 +511,15 @@ export function transformUpstreamToChatSse(upstream: Response, options: Transfor
         closed = true;
         if (timer !== undefined) clearTimeout(timer);
         if (abortListener && options.signal) options.signal.removeEventListener("abort", abortListener);
+        const safeError = isPluginError(error)
+          ? error
+          : failure("upstream_stream_error", 502, "上游流读取失败 upstream stream failed", { category: "upstream" });
         try {
-          controller.error(error);
+          controller.error(safeError);
         } catch {
           // already closed
         }
-        void reader.cancel(error).catch(() => undefined);
+        void reader.cancel(safeError).catch(() => undefined);
       }
     },
     cancel(reason) {

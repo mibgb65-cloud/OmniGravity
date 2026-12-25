@@ -80,12 +80,33 @@ function routableEntry(catalog: AccountCatalog, id: string) {
   return catalog.routable[id];
 }
 
+function selectableIds(catalog: AccountCatalog): Set<string> {
+  const set = new Set<string>();
+  if (Array.isArray(catalog.published)) {
+    for (const entry of catalog.published) {
+      if (entry && typeof entry.id === "string") set.add(entry.id);
+    }
+  }
+  return set;
+}
+
+function selectableEntry(catalog: AccountCatalog, id: string, selectable: Set<string>) {
+  if (!selectable.has(id)) return undefined;
+  return routableEntry(catalog, id);
+}
+
 function unsupportedEffort(model: string, effort: string): never {
   throw failure("unsupported_effort", 400, `不支持的档位 unsupported effort: ${effort} (model ${model})`);
 }
 
-function familyExistsInLayer(catalog: AccountCatalog, variants: string[], tiered: boolean): boolean {
+function familyExistsInLayer(
+  catalog: AccountCatalog,
+  variants: string[],
+  tiered: boolean,
+  selectable: Set<string>,
+): boolean {
   for (const id of Object.keys(catalog.routable)) {
+    if (!selectable.has(id)) continue;
     const parsed = parseModelId(id);
     if (parsed.tiered !== tiered) continue;
     if (variants.includes(parsed.base)) return true;
@@ -113,6 +134,7 @@ export function resolveModelForAccount(catalog: AccountCatalog, request: ModelRe
   const variants = spellingsFor(parsed.base);
   const tiered = parsed.tiered;
   const suffix = layerSuffix(tiered);
+  const selectable = selectableIds(catalog);
   const explicitEffort = request.effort ?? request.bodyEffort;
   if (explicitEffort !== undefined && !KNOWN_EFFORTS.has(explicitEffort)) {
     unsupportedEffort(model, explicitEffort);
@@ -125,7 +147,7 @@ export function resolveModelForAccount(catalog: AccountCatalog, request: ModelRe
     }
     for (const variant of variants) {
       const candidate = `${variant}${suffix}-${effectiveEffort}`;
-      const entry = routableEntry(catalog, candidate);
+      const entry = selectableEntry(catalog, candidate, selectable);
       if (entry) {
         return {
           requestedModel: model,
@@ -137,7 +159,7 @@ export function resolveModelForAccount(catalog: AccountCatalog, request: ModelRe
         };
       }
     }
-    if (explicitEffort !== undefined && familyExistsInLayer(catalog, variants, tiered)) {
+    if (explicitEffort !== undefined && familyExistsInLayer(catalog, variants, tiered, selectable)) {
       unsupportedEffort(model, effectiveEffort);
     }
     unavailable(model);
@@ -145,7 +167,7 @@ export function resolveModelForAccount(catalog: AccountCatalog, request: ModelRe
 
   for (const variant of variants) {
     const bareCandidate = `${variant}${suffix}`;
-    const bareEntry = routableEntry(catalog, bareCandidate);
+    const bareEntry = selectableEntry(catalog, bareCandidate, selectable);
     if (bareEntry) {
       return {
         requestedModel: model,
@@ -160,7 +182,7 @@ export function resolveModelForAccount(catalog: AccountCatalog, request: ModelRe
   for (const effort of DEFAULT_EFFORT_ORDER) {
     for (const variant of variants) {
       const candidate = `${variant}${suffix}-${effort}`;
-      const entry = routableEntry(catalog, candidate);
+      const entry = selectableEntry(catalog, candidate, selectable);
       if (entry) {
         return {
           requestedModel: model,

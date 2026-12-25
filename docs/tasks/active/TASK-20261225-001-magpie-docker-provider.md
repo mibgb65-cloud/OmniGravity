@@ -229,3 +229,24 @@ In Progress
 - 第二次审查退回测试阶段提交：`3cf1c15`（对齐真实 Magpie v0.1.7582 宿主/Docker 接口契约并补充回归；未修改 `src/`）。
 - 审查退回测试记录提交：`81c7359`（记录测试阶段提交哈希）。
 - 审查退回实现修复提交：`a341212`（修复授权/凭据/选项能力/目录额度/调度/推理/Docker 与部署文档；未修改 `tests/`）。
+
+### 第二次审查退回修复（第三轮，已完成）
+
+- 按 Code review 意见修复实现（未修改 `tests/`）：
+  - 真实宿主形状与能力：无注入 runtime 且无 `magpie.hostCapabilities` 的真实宿主形状明确报 `host_incompatible` 并列出 `capability/routing/credential/oauth/store` 阻塞项，`config` 不注册 Provider、`authorize` 阻塞、零外联；`maxAttempts` 必须严格为 3；设置改从插件第二参数 package options 读取（保留读取失败为 `configuration_unavailable`）。
+  - 登录与宿主契约：OAuth 成功结果带 `refresh: ""` 满足 `keptAs`；先写受保护凭据库，再以 `client.auth.set`、`path.id = omnigravity` 写入完整非敏感记录，写入被拒时回滚新凭据；不再调用 `client.auth.get`；重登按主体递增授权版本与新凭据引用，旧 loader 通过 getAuth 当前身份与创建时身份比对拒绝；token 交换中取消与等待 callback signal 取消均清理并返回 cancelled。
+  - 凭据刷新：刷新成功后立即通过带并发复检的 `updateIfVersion` 原子落库再上报 `expires`；校验刷新响应 scope 不降权（不足按失效处理）；校验库中主体/授权版本/过期；退出在途刷新通过未确认刷新回滚恢复旧库状态；`updateIfVersion` 二次读取拒绝并发覆盖。
+  - 额度/调度：`usageCmdOnly` 不再视为用户主动读取，受 `allowQuotaAutoRead` 限制；shared project `quota will reset after` 优先判定为 `project_rate_limited`，不触发换号。
+  - 目录/推理：历史未入选择器 Gemini 仅精确可调，裸家族/别名/默认档不可命中；嵌套 schema `type` 白名单校验；签名缓存按会话（含 `x-magpie-session`）、重复 id 分会话保存、过期标记清理与 256 条容量淘汰，会话隔离失败明确拒绝；SSE 首帧预检改为受超时/取消约束的等待，交付前仅 DONE/空流/坏首帧/首读异常返回 502 且脱敏，交付后断流/读异常不泄露哨兵；非 2xx 响应体读取有 64 KiB 上限与超时并取消上游。
+  - Docker/文档：冒烟/重建改用 v0.1.7582 真实命令与路由（`/magpie plugin add <路径>`、`/magpie plugin login omnigravity`、`/magpie healthcheck`、`/magpie models`、`/magpie quota omnigravity --json`、`/magpie provider refresh omnigravity`、`/v1/models`、`/v1/magpie/quotas`、`/v1/chat/completions`、版本化 `magpie-bun`），重建校验 omnigravity 专属身份并验证刷新后独立推理；回滚每次生成全新隔离卷、chown UID 65532、保留原卷、复测加载/健康/模型/推理且成功实例保持运行；中文文档同步真实命令/路径/端口并移除虚构内容。
+- 测试契约问题（未修改测试）：
+  1. `tests/p-inference.test.ts:766-778` P08 插件首帧后超时用例：`host.chat` 返回 Promise 后立即同步执行 `controller.enqueue(...)`，而生成处理器中的 `controller` 只在后续微任务调用上游处理器时才赋值，因此必然出现 `controller` 为 undefined 的 TypeError。已用带 `waitUntil(controller !== undefined)` 的临时探针验证实现本身在首帧后超时返回 `upstream_timeout` 并取消上游。
+  2. `tests/a-auth-credentials.test.ts:1068-1079` A14 退出后 `host.chat(..., { authOverride: oldAuth, skipFresh: true })`：模拟宿主 `staleDelivery` 让 `getAuth()` 始终返回旧记录，未暴露 `authFile` 已删除；`client.auth.get` 是 `{data:undefined}` stub 且 H02 禁止依赖。旧记录与正常种子账号记录完全同形，插件无任何可观察信号可区分，无法在不破坏所有种子账号或违反宿主契约的前提下拒绝。测试应让 getAuth 在退出后返回 undefined（真实 `authCopy` 行为）或由宿主侧拒绝该覆盖。
+
+### 第二次审查退回修复验证（第三轮，2026-12-25）
+
+- `tsc --noEmit`：通过。
+- `bun test`（Bun 1.5.0）：86 项运行完成，**84 项通过、2 项失败**，2022 个断言（连续两次一致）。
+  - 通过覆盖：H01–H06、A01–A13、A15–A16、M01–M15、Q01–Q11、R01–R15、P01–P07、P09–P15、D01–D08。
+  - 失败仅为上述 P08 同步 `controller` 测试缺陷与 A14 stale authOverride 测试契约问题。
+- 仍未执行真实 Docker 引擎冒烟（引擎未运行）、真实 Magpie 宿主或真实上游联调；未使用真实账号、生产卷或 VPS；真实 OAuth 应用与内部 API 许可仍阻塞，以上均未验收。

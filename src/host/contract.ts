@@ -49,7 +49,7 @@ export function inspectHostCompatibility(capabilities: HostCapabilities): HostCo
     if (routing.preferredTier !== true) routingMissing.push("preferredTier");
     if (routing.fixedAccount !== true) routingMissing.push("fixedAccount");
     if (routing.retryClassification !== true) routingMissing.push("retryClassification");
-    if (typeof routing.maxAttempts !== "number" || routing.maxAttempts < 3) routingMissing.push("maxAttempts>=3");
+    if (typeof routing.maxAttempts !== "number" || routing.maxAttempts !== 3) routingMissing.push("maxAttempts=3");
   }
   if (routingMissing.length > 0) {
     blockers.push(

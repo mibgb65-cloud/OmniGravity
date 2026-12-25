@@ -92,6 +92,21 @@ export function createCredentialVault(store: SecretStore | undefined): Credentia
       if (typeof current.authVersion === "string" && current.authVersion !== expectedAuthVersion) {
         return false;
       }
+      // Re-read immediately before writing so a concurrent replacement with a
+      // different auth version or token is detected instead of overwritten.
+      let confirm: SecretRecord | null;
+      try {
+        confirm = await target.get(ref);
+      } catch {
+        throw failure("credential_store_unavailable", 503, "凭据存储不可用 (secret store unavailable)");
+      }
+      if (!confirm) return false;
+      if (typeof confirm.authVersion === "string" && confirm.authVersion !== expectedAuthVersion) {
+        return false;
+      }
+      if (confirm.accessToken !== current.accessToken || confirm.refreshToken !== current.refreshToken) {
+        return false;
+      }
       const value: SecretRecord = { ...secret, authVersion: expectedAuthVersion };
       try {
         await target.put(ref, value);

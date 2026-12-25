@@ -34,7 +34,7 @@ export interface OAuthStartOptions {
   existingAccount?: ExistingAuthorization;
   accountKey?: string;
   resolveExisting?: (subject: string) => ExistingAuthorization | undefined;
-  beforePersist?: (record: AuthorizedRecord) => Promise<void> | void;
+  afterPersist?: (record: AuthorizedRecord) => Promise<void> | void;
   onAuthorized?: (record: AuthorizedRecord) => Promise<void> | void;
 }
 
@@ -174,7 +174,7 @@ export async function completeAuthorization(input: {
   existingSubject?: string;
   existingAuthVersion?: string;
   resolveExisting?: (subject: string) => ExistingAuthorization | undefined;
-  beforePersist?: (record: AuthorizedRecord) => Promise<void> | void;
+  afterPersist?: (record: AuthorizedRecord) => Promise<void> | void;
   onAuthorized?: (record: AuthorizedRecord) => Promise<void> | void;
 }): Promise<AuthCallbackResult> {
   const { runtime } = input;
@@ -207,11 +207,17 @@ export async function completeAuthorization(input: {
         redirect: "manual",
       });
     } catch {
+      if (input.signal?.aborted) {
+        return { type: "failed", error: "授权已取消 (cancelled)", code: "cancelled", cancelled: true };
+      }
       return {
         type: "failed",
         error: "授权码兑换失败 exchange failed (token request error)；请重新授权 reauthorization required",
         code: "token_exchange_failed",
       };
+    }
+    if (input.signal?.aborted) {
+      return { type: "failed", error: "授权已取消 (cancelled)", code: "cancelled", cancelled: true };
     }
     if (!tokenResponse.ok) {
       const body = await safeJson(tokenResponse);
@@ -367,13 +373,6 @@ export async function completeAuthorization(input: {
       scopes,
       accountId,
     };
-    if (input.beforePersist) {
-      try {
-        await input.beforePersist(record);
-      } catch (error) {
-        return failureResult(error);
-      }
-    }
     const vault = createCredentialVault(runtime.secretStore);
     try {
       await vault.save(
@@ -389,6 +388,18 @@ export async function completeAuthorization(input: {
       );
     } catch (error) {
       return failureResult(error);
+    }
+    if (input.afterPersist) {
+      try {
+        await input.afterPersist(record);
+      } catch (error) {
+        try {
+          await vault.remove(credentialRef);
+        } catch {
+          // rollback is best-effort
+        }
+        return failureResult(error);
+      }
     }
     if (input.onAuthorized) {
       try {
@@ -409,6 +420,7 @@ export async function completeAuthorization(input: {
       authVersion,
       scopes,
       accountId,
+      refresh: "",
     };
   } catch (error) {
     return failureResult(error);
@@ -491,6 +503,19 @@ export async function refreshOAuthToken(input: {
   const body = await safeJson(response);
   if (!body) {
     throw failure("credential_refresh_failed", 502, "刷新响应无效 invalid refresh response", { category: "auth" });
+  }
+  const refreshScopes =
+    typeof body.scope === "string" && body.scope.trim().length > 0
+      ? body.scope.split(/\s+/).filter(Boolean)
+      : [];
+  const missingRefreshScopes = REQUIRED_SCOPES.filter((scope) => !refreshScopes.includes(scope));
+  if (missingRefreshScopes.length > 0) {
+    throw failure(
+      "scope_mismatch",
+      403,
+      `刷新后权限 scope 不足 (permission): ${missingRefreshScopes.join(" ")}`,
+      { signIn: "expired" },
+    );
   }
   const accessToken = typeof body.access_token === "string" ? body.access_token : "";
   if (!accessToken) {
@@ -617,7 +642,7 @@ export async function startLoopbackAuthorization(options: OAuthStartOptions): Pr
       existingAccount: options.existingAccount,
       existingSubject: options.existingAccount?.subject,
       resolveExisting: options.resolveExisting,
-      beforePersist: options.beforePersist,
+      afterPersist: options.afterPersist,
       onAuthorized: options.onAuthorized,
     })
       .then((outcome) => {
@@ -796,6 +821,28 @@ export async function startLoopbackAuthorization(options: OAuthStartOptions): Pr
         error: "回调尚未通过本次回环校验 callback not validated by loopback",
         code: "callback_unverified",
       };
+    }
+    if (callbackOptions?.signal) {
+      const waitSignal = callbackOptions.signal;
+      if (waitSignal.aborted) {
+        cancelSession("cancelled");
+        return result ?? { type: "failed", error: "已取消授权 (cancelled)", code: "cancelled", cancelled: true };
+      }
+      return new Promise<AuthCallbackResult>((resolve) => {
+        let settled = false;
+        const finish = (value: AuthCallbackResult): void => {
+          if (settled) return;
+          settled = true;
+          waitSignal.removeEventListener("abort", onAbortWait);
+          resolve(value);
+        };
+        const onAbortWait = (): void => {
+          cancelSession("cancelled");
+          finish(result ?? { type: "failed", error: "已取消授权 (cancelled)", code: "cancelled", cancelled: true });
+        };
+        waitSignal.addEventListener("abort", onAbortWait, { once: true });
+        void resultPromise.then((value) => finish(value));
+      });
     }
     return resultPromise;
   };

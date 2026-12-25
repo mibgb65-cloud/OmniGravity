@@ -33,12 +33,15 @@ export interface DockerAdapter {
     env?: Record<string, string>;
     command?: string[];
     privileged?: boolean;
+    user?: string;
+    entrypoint?: string[];
   }): Promise<ContainerHandle>;
   removeContainer(id: string): Promise<void>;
-  probeHttp(url: string): Promise<{ status: number; body?: string }>;
+  probeHttp(url: string, init?: RequestInit): Promise<{ status: number; body?: string }>;
   createVolume?(name: string): Promise<void>;
   backupVolume?(name: string, id: string): Promise<void>;
   restoreVolume?(name: string, backupId: string): Promise<void>;
+  chownVolume?(name: string, uid: number): Promise<void>;
 }
 
 export interface DockerSmokePlan {

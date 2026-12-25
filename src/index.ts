@@ -16,7 +16,7 @@ import { groupForModel, QuotaStore, toUsageResult } from "./quota/quota";
 import { CooldownStore } from "./routing/cooldown";
 import { parseRetryAfter } from "./routing/retry_after";
 import { inspectHostCompatibility } from "./host/contract";
-import { SignatureStore, conversationKeyForMessages } from "./inference/tools";
+import { SignatureStore, signatureConversationKey } from "./inference/tools";
 import type { ToolCallInput } from "./inference/tools";
 import { buildGenerateRequest, validateChatRequest } from "./inference/request";
 import {
@@ -75,6 +75,17 @@ function accountKeyOf(auth: AuthRecord): string {
 
 function projectOf(auth: AuthRecord): string {
   return typeof auth.project === "string" ? auth.project : "";
+}
+
+function headerValue(headers: HeadersInit | undefined, name: string): string | undefined {
+  if (!headers) return undefined;
+  try {
+    const normalized = new Headers(headers);
+    const value = normalized.get(name);
+    return value ?? undefined;
+  } catch {
+    return undefined;
+  }
 }
 
 function errorResponse(status: number, code: string, message: string, headers: Record<string, string> = {}): Response {
@@ -264,30 +275,88 @@ async function fetchJsonWithDeadline(
   }
 }
 
-async function buildUpstreamErrorResponse(upstream: Response, now: number): Promise<Response> {
+const MAX_ERROR_BODY_BYTES = 64 * 1024;
+
+async function readBoundedErrorBody(
+  upstream: Response,
+  timeoutMs: number,
+): Promise<{ text: string; timedOut: boolean; truncated: boolean }> {
+  if (!upstream.body) return { text: "", timedOut: false, truncated: false };
+  const reader = upstream.body.getReader();
+  let timedOut = false;
+  let truncated = false;
+  let rejectDeadline: ((reason: unknown) => void) | undefined;
+  const deadline = new Promise<never>((_, reject) => {
+    rejectDeadline = reject;
+  });
+  deadline.catch(() => undefined);
+  const timer = setTimeout(() => {
+    timedOut = true;
+    rejectDeadline?.(new DOMException("The operation timed out", "TimeoutError"));
+  }, timeoutMs > 0 ? timeoutMs : 1);
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  try {
+    for (;;) {
+      const { value, done } = await Promise.race([reader.read(), deadline]);
+      if (done) break;
+      if (value) {
+        total += value.byteLength;
+        if (total > MAX_ERROR_BODY_BYTES) {
+          truncated = true;
+          await reader.cancel().catch(() => undefined);
+          break;
+        }
+        chunks.push(value);
+      }
+    }
+  } catch {
+    if (timedOut) {
+      await reader.cancel().catch(() => undefined);
+    }
+  } finally {
+    clearTimeout(timer);
+  }
+  const merged = new Uint8Array(Math.min(total, MAX_ERROR_BODY_BYTES));
+  let offset = 0;
+  for (const chunk of chunks) {
+    const remaining = merged.length - offset;
+    if (remaining <= 0) break;
+    const slice = chunk.byteLength <= remaining ? chunk : chunk.slice(0, remaining);
+    merged.set(slice, offset);
+    offset += slice.byteLength;
+  }
+  return { text: new TextDecoder("utf-8").decode(merged), timedOut, truncated };
+}
+
+async function buildUpstreamErrorResponse(upstream: Response, now: number, timeoutMs: number): Promise<Response> {
   const status = upstream.status;
   if (status >= 300 && status < 400) {
+    try {
+      await upstream.body?.cancel();
+    } catch {
+      // ignore
+    }
     return errorResponse(502, "invalid_upstream_response", "上游重定向被拒绝 upstream redirect rejected");
   }
-  let text = "";
-  try {
-    text = await upstream.text();
-  } catch {
-    text = "";
+  const body = await readBoundedErrorBody(upstream, timeoutMs);
+  if (body.timedOut) {
+    return errorResponse(504, "upstream_timeout", "上游响应超时 upstream response timed out");
   }
+  const text = body.text;
   let code = "upstream_error";
   let message = "上游错误 upstream error";
   let retryAfter: string | undefined;
   if (status === 429) {
-    if (/exhausted your capacity|quota will reset after/i.test(text)) {
+    if (/shared project|project quota|quota exceeded for quota metric|project_rate/i.test(text)) {
+      code = "project_rate_limited";
+      message = "项目级共享限流 project rate limited";
+    } else if (/exhausted your capacity|quota will reset after/i.test(text)) {
       code = "account_rate_limited";
       message = "上游账号限流 upstream account rate limited";
       const rawHeader = upstream.headers.get("retry-after");
       const parsed = parseRetryAfter(rawHeader, now);
       if (parsed !== null) retryAfter = String(Math.max(1, Math.ceil(parsed / 1000)));
-    } else if (/quota exceeded for quota metric|shared project|project quota|project_rate/i.test(text)) {
-      code = "project_rate_limited";
-      message = "项目级共享限流 project rate limited";
     } else {
       code = "upstream_rate_limited";
       message = "上游限流 upstream rate limited";
@@ -337,14 +406,7 @@ export const OmniGravityPlugin = async (input: MagpiePluginInput = {}, options?:
   let configError: PluginError | undefined;
   let settings: PluginSettings = {};
   try {
-    let rawSettings: unknown = options ?? {};
-    const magpie = input.magpie as Record<string, unknown> | undefined;
-    if (magpie && typeof magpie.options === "function") {
-      rawSettings = (magpie.options as (provider: string) => unknown)(PROVIDER_ID);
-    } else if (magpie && typeof magpie.option === "function") {
-      rawSettings = options ?? {};
-    }
-    settings = normalizePluginSettings(rawSettings ?? {});
+    settings = normalizePluginSettings(options ?? {});
   } catch (error) {
     configError = isPluginError(error)
       ? error
@@ -352,25 +414,45 @@ export const OmniGravityPlugin = async (input: MagpiePluginInput = {}, options?:
   }
   if (settings.oauthTimeoutMs !== undefined) runtime.oauthTimeoutMs = settings.oauthTimeoutMs;
   const magpieRecord = input.magpie as Record<string, unknown> | undefined;
+  const injectedRuntime = Boolean(input.runtime);
   const hostOverride = runtime.host;
   const baseCapabilities = defaultCapabilities();
-  const capabilities: HostCapabilities =
-    (magpieRecord?.hostCapabilities as HostCapabilities | undefined) ??
-    (hostOverride
-      ? {
-          ...baseCapabilities,
-          ...hostOverride,
-          hooks: { ...baseCapabilities.hooks, ...(hostOverride.hooks ?? {}) },
-          routing: { ...baseCapabilities.routing, ...(hostOverride.routing ?? {}) },
-        }
-      : baseCapabilities);
-  const compatibility: HostCompatibility = inspectHostCompatibility(capabilities);
+  const declaredCapabilities = magpieRecord?.hostCapabilities as HostCapabilities | undefined;
+  const capabilities: HostCapabilities | undefined =
+    declaredCapabilities ??
+    (injectedRuntime
+      ? hostOverride
+        ? {
+            ...baseCapabilities,
+            ...hostOverride,
+            hooks: { ...baseCapabilities.hooks, ...(hostOverride.hooks ?? {}) },
+            routing: { ...baseCapabilities.routing, ...(hostOverride.routing ?? {}) },
+          }
+        : baseCapabilities
+      : undefined);
+  const compatibility: HostCompatibility = capabilities
+    ? inspectHostCompatibility(capabilities)
+    : {
+        compatible: false,
+        blockers: [
+          {
+            code: "host_capabilities_unavailable",
+            capability: "capability/routing/credential/oauth/store",
+            detail:
+              "真实宿主未声明 routing、quota、credential、oauth 与受保护存储能力，无法验证兼容性 (host capabilities unavailable)",
+            blocking: true,
+          },
+        ],
+        checked: ["capabilities"],
+      };
   let hostBlockerError: PluginError | undefined;
   if (!compatibility.compatible) {
     hostBlockerError = failure(
       "host_incompatible",
       501,
-      `宿主不兼容 host incompatible blocked: ${compatibility.blockers.map((item) => item.code).join(", ")}`,
+      `宿主不兼容 host incompatible blocked: capability/routing/credential/oauth/store ${compatibility.blockers
+        .map((item) => item.code)
+        .join(", ")}`,
       { blockers: compatibility.blockers.map((item) => `${item.code}:${item.capability}`) },
     );
   }
@@ -386,8 +468,7 @@ export const OmniGravityPlugin = async (input: MagpiePluginInput = {}, options?:
   const accountMeta = new Map<string, AccountMeta>();
   const subjectGenerations = new Map<string, SubjectGeneration>();
   const refreshInFlight = new Map<string, Promise<Partial<AuthRecord> | undefined>>();
-  const pendingRefreshes = new Map<string, PendingRefresh>();
-  const applyInFlight = new Map<string, Promise<SecretRecord>>();
+  const unconfirmedRefreshes = new Map<string, SecretRecord>();
   let activeSession: AuthorizationSession | undefined;
 
   const checkReady = (): void => {
@@ -489,6 +570,25 @@ export const OmniGravityPlugin = async (input: MagpiePluginInput = {}, options?:
     return { accountId, authVersion, subject };
   };
 
+  const validateSecretForAuth = (secret: SecretRecord, auth: AuthRecord, checkExpiry: boolean): void => {
+    const version = authVersionOf(auth);
+    if (typeof secret.subject === "string" && secret.subject.length > 0 && secret.subject !== auth.subject) {
+      throw failure("auth_identity_mismatch", 401, "凭据主体与登录身份不一致 credential subject mismatch", {
+        category: "auth",
+      });
+    }
+    if (typeof secret.authVersion === "string" && secret.authVersion.length > 0 && secret.authVersion !== version) {
+      throw failure("auth_version_mismatch", 401, "凭据版本与登录授权不一致 credential version mismatch", {
+        category: "auth",
+      });
+    }
+    if (checkExpiry) {
+      if (typeof secret.expiresAt === "number" && Number.isFinite(secret.expiresAt) && secret.expiresAt <= runtime.now()) {
+        throw failure("sign_in_expired", 401, "凭据已过期 expired credential；请重新授权", { signIn: "expired" });
+      }
+    }
+  };
+
   const requireSecret = async (auth: AuthRecord): Promise<SecretRecord> => {
     const accountId = authAccountId(auth);
     const secret = await vault.load(auth.credentialRef);
@@ -497,7 +597,22 @@ export const OmniGravityPlugin = async (input: MagpiePluginInput = {}, options?:
       markInvalidated(auth);
       throw failure("account_removed", 404, "账号凭据不存在或已退出 account credential missing");
     }
+    validateSecretForAuth(secret, auth, true);
     return secret;
+  };
+
+  const rollbackLastUnconfirmedRefresh = async (): Promise<void> => {
+    const keys = Array.from(unconfirmedRefreshes.keys());
+    if (keys.length === 0) return;
+    const key = keys[keys.length - 1];
+    const oldSecret = unconfirmedRefreshes.get(key);
+    unconfirmedRefreshes.delete(key);
+    if (!oldSecret) return;
+    try {
+      await vault.save(key, oldSecret);
+    } catch {
+      // rollback is best-effort
+    }
   };
 
   const loadCurrentSecret = async (auth: AuthRecord): Promise<SecretRecord> => {
@@ -508,28 +623,10 @@ export const OmniGravityPlugin = async (input: MagpiePluginInput = {}, options?:
     if (auth.expires <= runtime.now()) {
       throw failure("sign_in_expired", 401, "凭据已过期 expired credential；请重新授权", { signIn: "expired" });
     }
-    const { accountId, authVersion } = noteAuth(auth);
-    const key = `${auth.credentialRef}|${authVersion}`;
-    const applying = applyInFlight.get(key);
-    if (applying) return applying;
-    const pending = pendingRefreshes.get(key);
-    if (!pending) return requireSecret(auth);
-    const applyPromise = (async (): Promise<SecretRecord> => {
-      try {
-        const meta = accountMeta.get(accountId);
-        if (isInvalidated(auth) || (meta && (meta.authVersion !== authVersion || meta.credentialRef !== auth.credentialRef))) {
-          return await requireSecret(auth);
-        }
-        const updated = await vault.updateIfVersion(auth.credentialRef, authVersion, pending.secret);
-        pendingRefreshes.delete(key);
-        if (updated) return pending.secret;
-        return await requireSecret(auth);
-      } finally {
-        applyInFlight.delete(key);
-      }
-    })();
-    applyInFlight.set(key, applyPromise);
-    return applyPromise;
+    noteAuth(auth);
+    const secret = await requireSecret(auth);
+    unconfirmedRefreshes.delete(auth.credentialRef);
+    return secret;
   };
 
   const fetchCatalog = async (
@@ -626,6 +723,7 @@ export const OmniGravityPlugin = async (input: MagpiePluginInput = {}, options?:
         markInvalidated(auth);
         throw failure("account_removed", 404, "账号凭据不存在或已退出 account credential missing");
       }
+      validateSecretForAuth(secret, auth, false);
       if (typeof secret.refreshToken !== "string" || secret.refreshToken.length === 0) {
         markInvalidated(auth);
         throw failure("sign_in_expired", 401, "登录已失效，请重新授权 sign-in expired", { signIn: "expired" });
@@ -658,8 +756,12 @@ export const OmniGravityPlugin = async (input: MagpiePluginInput = {}, options?:
         accessToken: token.accessToken,
         refreshToken: token.refreshToken ?? secret.refreshToken,
         expiresAt: token.expiresAt,
+        ...(typeof auth.subject === "string" ? { subject: auth.subject } : {}),
+        ...(typeof auth.email === "string" ? { email: auth.email } : {}),
       };
-      pendingRefreshes.set(key, { secret: updatedSecret, expiresAt: token.expiresAt });
+      const updated = await vault.updateIfVersion(auth.credentialRef, version, updatedSecret);
+      if (!updated) return undefined;
+      unconfirmedRefreshes.set(auth.credentialRef, secret);
       const binding = await registry.get(accountId);
       if (binding) {
         await registry.register({ ...binding, expires: token.expiresAt });
@@ -716,12 +818,12 @@ export const OmniGravityPlugin = async (input: MagpiePluginInput = {}, options?:
         const known = subjectGenerations.get(subject);
         return known ? { ...known } : undefined;
       },
-      beforePersist: async (record: AuthorizedRecord) => {
+      afterPersist: async (record: AuthorizedRecord) => {
         const setter = input.client?.auth?.set;
         if (typeof setter !== "function") return;
         try {
           await setter({
-            path: { id: record.accountId ?? record.subject },
+            path: { id: PROVIDER_ID },
             body: {
               type: "oauth",
               credentialRef: record.credentialRef,
@@ -734,6 +836,7 @@ export const OmniGravityPlugin = async (input: MagpiePluginInput = {}, options?:
               authVersion: record.authVersion,
               scopes: record.scopes,
               accountId: record.accountId ?? record.subject,
+              refresh: "",
             },
           });
         } catch {
@@ -754,14 +857,8 @@ export const OmniGravityPlugin = async (input: MagpiePluginInput = {}, options?:
         }
         if (oldAccountId && oldAccountId !== record.accountId) invalidateAccountState(oldAccountId);
         invalidateAccountState(record.accountId);
-        for (const pendingKey of Array.from(pendingRefreshes.keys())) {
-          if (
-            (oldGen && pendingKey.startsWith(`${oldGen.credentialRef}|`)) ||
-            pendingKey.startsWith(`${record.credentialRef}|`)
-          ) {
-            pendingRefreshes.delete(pendingKey);
-          }
-        }
+        unconfirmedRefreshes.delete(record.credentialRef);
+        if (oldGen) unconfirmedRefreshes.delete(oldGen.credentialRef);
         subjectGenerations.set(record.subject, {
           accountId: record.accountId,
           authVersion: record.authVersion,
@@ -811,7 +908,7 @@ export const OmniGravityPlugin = async (input: MagpiePluginInput = {}, options?:
     usageOptions: UsageOptions = {},
   ): Promise<UsageResult> => {
     if (configError) throw configError;
-    const asked = usageOptions?.asked === true || usageOptions?.usageCmdOnly === true;
+    const asked = usageOptions?.asked === true;
     if (hostBlockerError) {
       const onlyQuotaForbidden =
         compatibility.blockers.length === 1 && compatibility.blockers[0].code === "quota_query_forbidden";
@@ -834,7 +931,7 @@ export const OmniGravityPlugin = async (input: MagpiePluginInput = {}, options?:
       throw failure("sign_in_expired", 401, "登录已失效，请重新授权 sign-in expired", { signIn: "expired" });
     }
     const { accountId, authVersion } = noteAuth(auth);
-    const quotaMode = capabilities.quotaQuery ?? "allowed";
+    const quotaMode = capabilities?.quotaQuery ?? "allowed";
     const settingsAllow = settings.allowQuotaAutoRead !== false;
     const allowFetch = asked ? quotaMode !== "forbidden" : quotaMode === "allowed" && settingsAllow;
     if (!allowFetch) {
@@ -895,55 +992,42 @@ export const OmniGravityPlugin = async (input: MagpiePluginInput = {}, options?:
     if (configError) throw configError;
     if (hostBlockerError) throw hostBlockerError;
     ensureAppAuthorized();
-    try {
-      const initial = await getAuth();
-      if (initial && typeof input.client?.auth?.get === "function") {
-        const accountId = authAccountId(initial);
-        if (accountMeta.has(accountId)) {
-          let hostAuth: unknown;
-          try {
-            hostAuth = await input.client.auth.get({ path: { id: accountId } });
-          } catch {
-            hostAuth = undefined;
-          }
-          if (!hostAuth) {
-            invalidateAccountState(accountId);
-            markInvalidated(initial);
-            throw failure("account_removed", 404, "账号已退出或凭据已移除 account removed");
-          }
-          const current = hostAuth as AuthRecord;
-          if (
-            current.subject !== initial.subject ||
-            current.authVersion !== initial.authVersion ||
-            current.credentialRef !== initial.credentialRef
-          ) {
-            invalidateAccountState(accountId);
-            markInvalidated(initial);
-            throw failure("auth_changed", 401, "授权已变化 auth identity changed", { category: "auth" });
-          }
-        }
-      }
-    } catch (error) {
-      if (isPluginError(error) && (error.code === "account_removed" || error.code === "auth_changed")) {
-        throw error;
-      }
+    const initial = await getAuth();
+    if (!initial) {
+      await rollbackLastUnconfirmedRefresh();
+      throw failure("account_removed", 404, "账号已退出或凭据已移除 account removed");
     }
+    if (
+      typeof initial.subject === "string" &&
+      typeof initial.credentialRef === "string" &&
+      typeof initial.authVersion === "string"
+    ) {
+      noteAuth(initial);
+    }
+    const createdAuth = initial;
 
     const fetchFn = async (_input: string | URL | Request, init?: RequestInit): Promise<Response> => {
       checkReady();
       ensureAppAuthorized();
       const auth = await getAuth();
+      if (!auth) {
+        await rollbackLastUnconfirmedRefresh();
+        throw failure("account_removed", 404, "账号已退出或凭据已移除 account removed");
+      }
+      if (
+        auth.subject !== createdAuth.subject ||
+        auth.authVersion !== createdAuth.authVersion ||
+        auth.credentialRef !== createdAuth.credentialRef
+      ) {
+        invalidateAccountState(authAccountId(createdAuth));
+        markInvalidated(createdAuth);
+        throw failure("auth_changed", 401, "授权已变化 auth identity changed", { category: "auth" });
+      }
       validateAuthRecord(auth);
       if (isInvalidated(auth)) {
         throw failure("sign_in_expired", 401, "登录已失效，请重新授权 sign-in expired", { signIn: "expired" });
       }
       const { accountId, authVersion } = noteAuth(auth);
-      const meta = accountMeta.get(accountId);
-      if (meta && (meta.authVersion !== authVersion || meta.credentialRef !== auth.credentialRef)) {
-        invalidateAccountState(accountId);
-        markInvalidated(auth);
-        throw failure("auth_changed", 401, "授权已变化 auth identity changed", { category: "auth" });
-      }
       const secret = await loadCurrentSecret(auth);
       const rawBody = typeof init?.body === "string" ? init.body : "";
       let request: ChatCompletionRequest;
@@ -990,6 +1074,7 @@ export const OmniGravityPlugin = async (input: MagpiePluginInput = {}, options?:
         return errorResponse(pluginError.status, pluginError.code, pluginError.message);
       }
       const accountKey = accountKeyOf(auth);
+      const sessionKey = headerValue(init?.headers, "x-magpie-session") ?? "";
       let built;
       try {
         built = buildGenerateRequest({
@@ -1001,6 +1086,7 @@ export const OmniGravityPlugin = async (input: MagpiePluginInput = {}, options?:
           accountKey,
           signatures,
           now: runtime.now(),
+          sessionKey,
         });
       } catch (error) {
         const pluginError = toPluginFailure(error);
@@ -1033,10 +1119,10 @@ export const OmniGravityPlugin = async (input: MagpiePluginInput = {}, options?:
       }
 
       if (upstream.status < 200 || upstream.status >= 300) {
-        return buildUpstreamErrorResponse(upstream, runtime.now());
+        return buildUpstreamErrorResponse(upstream, runtime.now(), requestTimeoutMs);
       }
 
-      const conversationKey = conversationKeyForMessages(request.messages);
+      const conversationKey = signatureConversationKey(sessionKey, request.messages);
       const onToolCalls = (calls: unknown[]): void => {
         signatures.remember(accountKey, resolved.upstreamModel, calls as ToolCallInput[], {
           conversationKey,
