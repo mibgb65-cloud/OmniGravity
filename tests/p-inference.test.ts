@@ -524,6 +524,9 @@ test("P06 rejects invalid upstream JSON before delivery with 502 and ends broken
   expect(brokenText).not.toContain("[DONE]");
   expect(brokenText).not.toContain(sentinel);
   expect(brokenError).not.toContain(sentinel);
+  // An upstream error after delivery must error/cancel the downstream stream,
+  // not end it cleanly as a success.
+  expect(brokenError.length).toBeGreaterThan(0);
   expect(host.upstream.generateCalls.length).toBe(generateBefore + 1);
 });
 
@@ -605,6 +608,70 @@ test("P07 bounds oversized JSON, SSE lines, cumulative text and tool-call counts
     bounded = true;
   }
   expect(bounded).toBe(true);
+
+  // Stream preflight must be incrementally bounded: comments and empty
+  // frames without any first model frame cannot make it buffer an entire
+  // oversized stream before rejecting/cancelling.
+  {
+    const host = await createFakeHost({ pluginOptions: { requestTimeoutMs: 4000 } });
+    host.upstream.setModelsResponse("A", availableModelsRaw(["gemini-helium-high"]));
+    const commentChunk = new TextEncoder().encode(": keepalive\n\n");
+    let pulls = 0;
+    let cancelled = false;
+    host.upstream.setGenerateHandler("A", () => {
+      const stream = new ReadableStream<Uint8Array>({
+        pull(controller) {
+          pulls += 1;
+          if (pulls > 2048) {
+            controller.close();
+            return;
+          }
+          controller.enqueue(commentChunk);
+        },
+        cancel() {
+          cancelled = true;
+        },
+      });
+      return new Response(stream, { status: 200, headers: { "content-type": "text/event-stream" } });
+    });
+    const pending = host.chat("A", {
+      model: "gemini-helium-high",
+      stream: true,
+      messages: [{ role: "user", content: "comments only" }],
+    });
+    pending.catch(() => undefined);
+    const response = await withTimeout(pending, 1500, "preflight comments-only bound");
+    expect(response.status).toBeGreaterThanOrEqual(400);
+    expect(pulls).toBeLessThan(2048);
+    await waitUntil(() => cancelled, 1000, "oversized comment stream cancelled");
+  }
+
+  // Comments and empty frames before a valid first frame are skipped, and a
+  // small bounded prefix still streams normally.
+  {
+    const host = await createFakeHost();
+    host.upstream.setModelsResponse("A", availableModelsRaw(["gemini-helium-high"]));
+    host.upstream.setGenerateHandler("A", () =>
+      sseResponse([
+        ": keepalive\n\n",
+        "\n\n",
+        sseFrame({ response: { candidates: [{ content: { parts: [{ text: "ok" }] }, finishReason: "STOP" }] } }),
+      ]),
+    );
+    const response = await withTimeout(
+      host.chat("A", {
+        model: "gemini-helium-high",
+        stream: true,
+        messages: [{ role: "user", content: "comments then frame" }],
+      }),
+      1500,
+      "preflight comments then valid frame",
+    );
+    expect(response.status).toBe(200);
+    const text = await response.text();
+    expect(text).toContain("ok");
+    expect(text).toContain("[DONE]");
+  }
 });
 
 test("P08 applies backpressure, cancels upstream on disconnect, times out distinguishably and recovers for the next request", async () => {
@@ -773,6 +840,7 @@ test("P08 applies backpressure, cancels upstream on disconnect, times out distin
       messages: [{ role: "user", content: "timeout after first" }],
     });
     pending.catch(() => undefined);
+    await waitUntil(() => controller !== undefined, 1000, "upstream stream controller ready");
     controller.enqueue(
       encoder.encode(sseFrame({ response: { candidates: [{ content: { parts: [{ text: "first" }] } }] } })),
     );
@@ -844,7 +912,9 @@ test("P08 applies backpressure, cancels upstream on disconnect, times out distin
       "plugin non-2xx body timeout",
     );
     expect(Date.now() - startedAt).toBeLessThan(400);
-    expect([503, 504]).toContain(response.status);
+    expect(response.status).toBe(504);
+    const slowBody = (await response.json()) as { error?: { code?: string } };
+    expect(slowBody.error?.code).toBe("upstream_timeout");
     await waitUntil(() => slowCancelled, 1000, "slow non-2xx body cancelled");
   }
 
@@ -871,9 +941,9 @@ test("P08 applies backpressure, cancels upstream on disconnect, times out distin
       1500,
       "plugin huge non-2xx body",
     );
-    expect([503, 502]).toContain(response.status);
-    expect(pulls).toBeLessThan(20);
-    expect(hugeCancelled || pulls <= 9).toBe(true);
+    expect([503, 502, 504]).toContain(response.status);
+    expect(pulls).toBeLessThanOrEqual(3);
+    expect(hugeCancelled).toBe(true);
   }
 });
 
@@ -1702,6 +1772,95 @@ test("P12 rejects orphan, duplicate and unsafe continuations and never borrows s
   expect(
     capStore.resolve("A", "m", { id: "c-149-a", name: "weather", arguments: '{"i":149,"k":"a"}', args: { i: 149, k: "a" } }, T, "conv-149"),
   ).toBe("sig-149-a");
+
+  // Diagnostics snapshots must not leak tool argument bodies, conversation
+  // session keys or the signature itself.
+  {
+    const snapStore = new SignatureStore();
+    snapStore.remember(
+      "A",
+      "m",
+      [
+        {
+          id: "snap-call",
+          name: "weather",
+          arguments: '{"city":"SecretCity"}',
+          args: { city: "SecretCity" },
+          signature: "sig-secret-snapshot",
+        },
+      ],
+      { conversationKey: "ses-secret-snapshot", expiresAt: T + 3600_000 },
+    );
+    const snapText = JSON.stringify(snapStore.snapshot());
+    expect(snapText).not.toContain("sig-secret-snapshot");
+    expect(snapText).not.toContain("SecretCity");
+    expect(snapText).not.toMatch(/conversationKey|ses-secret-snapshot|sessionKey|signature|arguments/i);
+  }
+
+  // Without a trusted session, entries are not borrowed across sessions:
+  // a wildcard entry is not used for a session-scoped continuation and a
+  // session-scoped entry is not used for a sessionless continuation.
+  {
+    const wildStore = new SignatureStore();
+    wildStore.remember(
+      "A",
+      "m",
+      [{ ...callA, signature: "sig-wildcard" }],
+      { expiresAt: T + 3600_000 },
+    );
+    expect(wildStore.resolve("A", "m", callA, T, "ses-1")).toBeUndefined();
+    expect(wildStore.resolve("A", "m", callA, T)).toBe("sig-wildcard");
+    const sessionOnlyStore = new SignatureStore();
+    sessionOnlyStore.remember(
+      "A",
+      "m",
+      [{ ...callA, signature: "sig-session-only" }],
+      { conversationKey: "ses-only", expiresAt: T + 3600_000 },
+    );
+    expect(sessionOnlyStore.resolve("A", "m", callA, T)).toBeUndefined();
+    expect(sessionOnlyStore.resolve("A", "m", callA, T, "ses-only")).toBe("sig-session-only");
+  }
+
+  // Oversized signatures or argument bodies exceed the cache byte bound and
+  // are not retained.
+  {
+    const hugeSig = "s".repeat(1024 * 1024);
+    const hugeSigStore = new SignatureStore();
+    hugeSigStore.remember(
+      "A",
+      "m",
+      [{ id: "big-sig", name: "weather", arguments: '{"x":1}', args: { x: 1 }, signature: hugeSig }],
+      { conversationKey: "ses-big-sig", expiresAt: T + 3600_000 },
+    );
+    expect(
+      hugeSigStore.resolve(
+        "A",
+        "m",
+        { id: "big-sig", name: "weather", arguments: '{"x":1}', args: { x: 1 } },
+        T,
+        "ses-big-sig",
+      ),
+    ).toBeUndefined();
+    expect(JSON.stringify(hugeSigStore.snapshot()).length).toBeLessThan(100_000);
+    const hugeArgs = { blob: "a".repeat(1024 * 1024) };
+    const hugeArgsText = JSON.stringify(hugeArgs);
+    const hugeArgsStore = new SignatureStore();
+    hugeArgsStore.remember(
+      "A",
+      "m",
+      [{ id: "big-args", name: "weather", arguments: hugeArgsText, args: hugeArgs, signature: "sig-small" }],
+      { conversationKey: "ses-big-args", expiresAt: T + 3600_000 },
+    );
+    expect(
+      hugeArgsStore.resolve(
+        "A",
+        "m",
+        { id: "big-args", name: "weather", arguments: hugeArgsText, args: hugeArgs },
+        T,
+        "ses-big-args",
+      ),
+    ).toBeUndefined();
+  }
 });
 
 test("P13 accepts OTHER only for Claude with complete tool calls and rejects OTHER without tools or for non-Claude", () => {

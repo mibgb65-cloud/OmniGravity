@@ -2,7 +2,7 @@
 
 本文说明如何在 VPS 上通过 Docker 运行 Magpie（基线 `yetone/magpie v0.1.7582`）并加载 OmniGravity Provider 插件。插件在 Magpie 插件宿主内完成登录、续期、账号级模型目录、分组额度展示、JSON/SSE 推理与工具续接；不调用 `agy` CLI/TUI，不依赖本地电脑或 OmniProxy 中转。
 
-> 重要：Google Code Assist 内部接口没有兼容承诺，社区旧直连插件已提示停号风险。只有获得许可的独立 OAuth 应用和已授权账号才可尝试真实授权。当前仓库的自动化测试仅使用模拟上游与模拟宿主，真实宿主隔离冒烟与真实上游联调尚未验收，不代表已完成生产部署。真实 Magpie v0.1.7582 宿主不提供受保护秘密存储与已声明的路由/额度能力时，插件会明确报宿主不兼容并阻塞注册。
+> 重要：Google Code Assist 内部接口没有兼容承诺，社区旧直连插件已提示停号风险。只有获得许可的独立 OAuth 应用和已授权账号才可尝试真实授权。当前基线：Docker 引擎未运行，真实 OAuth 应用/内部接口许可未确认，真实宿主隔离冒烟与真实上游联调处于阻塞、未验收状态；当前仅离线模拟宿主与模拟上游测试通过，不代表生产可用或已完成部署。离线/模拟冒烟与回滚复测只使用模拟上游与隔离卷，不得指向真实账号、真实 VPS 或生产凭据。真实 Magpie v0.1.7582 宿主不提供受保护秘密存储与已声明的路由/额度能力时，插件会明确报宿主不兼容并阻塞注册。
 
 ## 1. 固定版本与镜像基线
 
@@ -89,12 +89,14 @@ docker exec omnigravity-magpie /magpie plugin login omnigravity
 - 卷备份示例（备份前停止容器，避免写入中的卷状态不一致）：
 
 ```bash
+set -euo pipefail
+BACKUP_FILE="omnigravity-config-$(date +%Y%m%d-%H%M%S).tar.gz"
 docker stop omnigravity-magpie
 docker run --rm --entrypoint tar \
   -v omnigravity-config:/data:ro \
   -v /srv/omnigravity/backups:/backup \
   ghcr.io/yetone/magpie:0.1.7582 \
-  -czf /backup/omnigravity-config-$(date +%Y%m%d-%H%M%S).tar.gz -C /data .
+  -czf "/backup/$BACKUP_FILE" -C /data .
 docker start omnigravity-magpie
 ```
 
@@ -104,8 +106,8 @@ docker start omnigravity-magpie
 
 1. 记录当前已验证版本与镜像摘要，并完成第 3 节卷备份。
 2. 拉取候选镜像并核对版本、平台与摘要；若摘要与上次验收版本不同，保留原已验证版本，将候选标记为待验证。
-3. 使用候选镜像运行宿主契约测试与隔离容器冒烟（只读插件挂载、独立卷、UID `65532`、模拟上游、无真实 Google 流量）。
-4. 仅在宿主契约与隔离冒烟均通过后人工采纳候选版本；插件不会自动更改 VPS 上的镜像。
+3. 使用候选镜像运行宿主契约测试与隔离容器冒烟（只读插件挂载、独立卷、UID `65532`、模拟上游、无真实 Google 流量）。模拟冒烟与复测不得指向真实账号、生产账号、真实 VPS 或生产凭据。
+4. 仅在宿主契约与隔离冒烟均通过后人工采纳候选版本；插件不会自动更改 VPS 上的镜像。所有步骤失败即停（fail-fast）：加载日志、UID、卷可写、隔离证据、chown、健康检查或推理复测任一失败，立即停止后续探测与注册。
 5. 更新插件代码时保持插件目录只读挂载，先备份卷，再替换插件文件并重建容器。
 
 ## 5. 回滚
@@ -113,18 +115,25 @@ docker start omnigravity-magpie
 更新后若健康检查失败，恢复上一固定版本与兼容的受保护卷备份。每次回滚都创建全新隔离卷，保留原始卷不被覆盖；确认备份可读后再启动回滚容器，复测加载、健康、模型与推理，成功实例保持运行。
 
 ```bash
+set -euo pipefail
 # 1. 停止当前容器（保留原卷不变）
 docker stop omnigravity-magpie
 docker rm omnigravity-magpie
 
 # 2. 本次回滚使用全新隔离卷（变量由操作者生成，重复回滚必须使用不同卷名）
 ROLLBACK_VOLUME="omnigravity-rollback-$(date +%Y%m%d-%H%M%S)-$$"
+BACKUP_FILE="omnigravity-config-20261225-000000.tar.gz"
 docker volume create "$ROLLBACK_VOLUME"
+# 镜像默认以非 root（65532）运行；先准备新卷属主，再以非 root 解包备份
+docker run --rm --user 0:0 --entrypoint /bin/sh \
+  -v "$ROLLBACK_VOLUME":/data \
+  ghcr.io/yetone/magpie:0.1.7582 \
+  -c 'chown 65532:65532 /data'
 docker run --rm --entrypoint tar \
   -v "$ROLLBACK_VOLUME":/data \
   -v /srv/omnigravity/backups:/backup:ro \
   ghcr.io/yetone/magpie:0.1.7582 \
-  -xzf /backup/<备份文件名>.tar.gz -C /data
+  -xzf "/backup/$BACKUP_FILE" -C /data
 docker run --rm --user 0:0 --entrypoint /bin/sh \
   -v "$ROLLBACK_VOLUME":/config \
   ghcr.io/yetone/magpie:0.1.7582 \
@@ -153,7 +162,7 @@ curl -sS -X POST http://127.0.0.1:3425/v1/chat/completions \
   -d '{"model":"omnigravity/gemini-helium-high","messages":[{"role":"user","content":"health"}],"stream":false}'
 ```
 
-也可使用 `/magpie quota omnigravity --json` 或 `GET /v1/magpie/quotas` 检查额度，使用 `/magpie provider refresh omnigravity` 触发刷新。健康检查失败时停止并移除回滚容器，原卷与备份保持不动。旧数据不得被新版本覆盖；凭据不进入镜像或仓库。
+也可使用 `/magpie quota omnigravity --json` 或 `GET /v1/magpie/quotas` 检查额度。`/magpie provider refresh omnigravity` 只刷新模型目录，不会刷新 OAuth 令牌或凭据；OAuth 刷新由 Magpie 宿主在凭据到期前自动调用插件 `auth.refresh` 完成，失效时需重新登录。所有步骤失败即停（fail-fast）：加载日志、卷可写、隔离证据、chown、健康检查或推理复测任一失败，立即停止后续探测，停止并移除回滚容器，原卷与备份保持不动。旧数据不得被新版本覆盖；凭据不进入镜像或仓库。
 
 ## 6. 镜像摘要变更
 

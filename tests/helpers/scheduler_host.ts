@@ -48,12 +48,14 @@ export async function outcomeFromPluginResponse(response: Response): Promise<Att
     // keep fallback
   }
   let bodyKind = "unknown";
-  if (response.status === 429) {
+  // Policy/safety refusal takes precedence over any rate-limit wording in
+  // the same error body; it must never trigger account switching.
+  if (code === "policy_rejected" || /policy|safety|prohibited|blocklist|recitation|spii/i.test(text)) {
+    bodyKind = "policy_refusal";
+  } else if (response.status === 429) {
     if (code === "account_rate_limited" || /exhausted your capacity|quota will reset after/i.test(text)) bodyKind = "subscription_rate_limit";
     else if (code === "project_rate_limited" || /shared project|project quota|project_rate/i.test(text)) bodyKind = "shared_project_rate_limit";
     else bodyKind = "unknown_429";
-  } else if (code === "policy_rejected" || /policy|safety|prohibited|blocklist|recitation/i.test(text)) {
-    bodyKind = "policy_refusal";
   }
   return {
     kind: "error",

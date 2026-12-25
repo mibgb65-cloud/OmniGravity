@@ -6,10 +6,10 @@ import { join } from "node:path";
 import { createFakeHost, FakeMagpieHost, TEST_OAUTH_APP } from "./helpers/fake_host";
 import type { SignInSession } from "./helpers/fake_host";
 import { FakeUpstream } from "./helpers/fake_upstream";
-import { accountSeed, availableModelsRaw, generateResponseJson, quotaSummaryRaw } from "./helpers/fixtures";
+import { accountSeed, availableModelsRaw, generateResponseJson, jsonResponse, quotaSummaryRaw } from "./helpers/fixtures";
 import { FakeSecretStore } from "./helpers/fake_secret_store";
 import { T } from "./helpers/clock";
-import { waitUntil, withTimeout } from "./helpers/async";
+import { deferred, waitUntil, withTimeout } from "./helpers/async";
 import { httpGet } from "./helpers/http";
 import { createCredentialVault } from "../src/auth/credentials";
 import { PROVIDER_ID } from "../src/config";
@@ -614,6 +614,91 @@ test("A07 stores only protected OAuth secrets, uses absolute ms expiry and keeps
   );
   expect(oldLoaderResult.failed).toBe(true);
   expect(host.upstream.generateCalls.length).toBe(0);
+
+  // A fresh host process (empty in-memory generations) must not overwrite a
+  // credential reference that already exists in the protected store.
+  {
+    const upstream = new FakeUpstream([accountSeed("A")]);
+    const store = new FakeSecretStore();
+    const firstHost = await createFakeHost({ upstream, accounts: [], secretStore: store });
+    const firstCode = upstream.issueCode("A", "code-restart-1");
+    const firstStarted = await firstHost.signIn();
+    expect(firstStarted.ok).toBe(true);
+    const firstFinished = await firstHost.completeCallback(firstStarted.session!, { code: firstCode });
+    expect(firstFinished.ok).toBe(true);
+    const firstAuth = firstHost.authRecord(firstFinished.savedAccountId!);
+    const firstSecret = structuredClone(store.map.get(firstAuth.credentialRef));
+
+    const secondHost = await createFakeHost({ upstream, accounts: [], secretStore: store });
+    const secondCode = upstream.issueCode("A", "code-restart-2");
+    const secondStarted = await secondHost.signIn();
+    expect(secondStarted.ok).toBe(true);
+    const secondFinished = await secondHost.completeCallback(secondStarted.session!, { code: secondCode });
+    expect(secondFinished.ok).toBe(true);
+    const secondAuth = secondHost.authRecord(secondFinished.savedAccountId!);
+    expect(secondAuth.credentialRef).not.toBe(firstAuth.credentialRef);
+    expect(store.map.get(firstAuth.credentialRef)).toEqual(firstSecret);
+    expect(store.map.get(secondAuth.credentialRef)?.accessToken).toBeTruthy();
+  }
+
+  // If a re-login overwrites an existing ref and the host then refuses the
+  // auth write, rollback must not delete the old credential.
+  {
+    const upstream = new FakeUpstream([accountSeed("A")]);
+    const store = new FakeSecretStore();
+    const firstHost = await createFakeHost({ upstream, accounts: [], secretStore: store });
+    const firstCode = upstream.issueCode("A", "code-refuse-1");
+    const firstStarted = await firstHost.signIn();
+    expect(firstStarted.ok).toBe(true);
+    const firstFinished = await firstHost.completeCallback(firstStarted.session!, { code: firstCode });
+    expect(firstFinished.ok).toBe(true);
+    const firstAuth = firstHost.authRecord(firstFinished.savedAccountId!);
+    const firstSecret = structuredClone(store.map.get(firstAuth.credentialRef));
+
+    const refusedHost = await createFakeHost({
+      upstream,
+      accounts: [],
+      secretStore: store,
+      authWriteRefused: true,
+    });
+    const secondCode = upstream.issueCode("A", "code-refuse-2");
+    const secondStarted = await refusedHost.signIn();
+    expect(secondStarted.ok).toBe(true);
+    const secondFinished = await refusedHost.completeCallback(secondStarted.session!, { code: secondCode });
+    expect(secondFinished.ok).toBe(false);
+    expect(`${secondFinished.error ?? ""}`).toMatch(/auth|store|write|refus|保存/i);
+    expect(refusedHost.authFile.size).toBe(0);
+    expect(store.map.get(firstAuth.credentialRef)).toEqual(firstSecret);
+  }
+
+  // Cancelling a sign-in while the protected vault write is in flight must
+  // not leave a credential or publish the auth record.
+  {
+    const upstream = new FakeUpstream([accountSeed("A")]);
+    const host = await createFakeHost({ upstream, accounts: [] });
+    const originalPut = host.secretStore.put.bind(host.secretStore);
+    const putStarted = deferred<void>();
+    const releasePut = deferred<void>();
+    host.secretStore.put = async (ref, value) => {
+      putStarted.resolve();
+      await releasePut.promise;
+      await originalPut(ref, value);
+    };
+    const code = upstream.issueCode("A", "code-cancel-put");
+    const started = await host.signIn();
+    expect(started.ok).toBe(true);
+    const session = started.session!;
+    const pending = host.completeCallback(session, { code });
+    pending.catch(() => undefined);
+    await withTimeout(putStarted.promise, 1500, "vault put started");
+    await host.cancelSignIn(session);
+    releasePut.resolve();
+    const outcome = await withTimeout(pending, 1500, "callback after cancel during vault write");
+    expect(outcome.ok).toBe(false);
+    await new Promise((resolve) => setTimeout(resolve, 40));
+    expect(host.authFile.size).toBe(0);
+    expect(host.secretStore.map.size).toBe(0);
+  }
 });
 
 test("A08 never publishes partial login or overwrites the old identity on exchange, refresh, expiry, email, subject or project failures", async () => {
@@ -677,6 +762,80 @@ test("A08 never publishes partial login or overwrites the old identity on exchan
     expect(host.secretStore.puts.length).toBe(0);
     expect(host.upstream.calls.filter((call) => call.path.includes("onboardUser")).length).toBe(0);
     expect(host.upstream.externalCalls).toEqual([]);
+  }
+
+  // Protected vault records carry subject/authVersion/project bindings; a
+  // missing, expired or mismatched record fails closed before generation.
+  {
+    const host = await createFakeHost();
+    const authB = host.authRecord("B");
+    expect(host.secretStore.map.get(authB.credentialRef)).toMatchObject({
+      subject: "subject-B",
+      authVersion: "v1",
+      project: "project-B",
+    });
+  }
+  {
+    const host = await createFakeHost();
+    host.upstream.setModelsResponse("A", availableModelsRaw(["gemini-helium-high"]));
+    host.authFile.get("B")!.credentialRef = host.authRecord("A").credentialRef;
+    const crossAccount = await failedText(() =>
+      host.chat("B", { model: "gemini-helium-high", messages: [{ role: "user", content: "A ref on B" }] }),
+    );
+    expect(crossAccount.failed).toBe(true);
+    expect(host.upstream.generateCalls.length).toBe(0);
+  }
+  {
+    const host = await createFakeHost();
+    host.upstream.setModelsResponse("A", availableModelsRaw(["gemini-helium-high"]));
+    host.authFile.get("B")!.project = "project-other";
+    const projectMismatch = await failedText(() =>
+      host.chat("B", { model: "gemini-helium-high", messages: [{ role: "user", content: "project mismatch" }] }),
+    );
+    expect(projectMismatch.failed).toBe(true);
+    expect(host.upstream.generateCalls.length).toBe(0);
+  }
+  {
+    const host = await createFakeHost();
+    host.upstream.setModelsResponse("A", availableModelsRaw(["gemini-helium-high"]));
+    const authB = host.authRecord("B");
+    host.secretStore.map.delete(authB.credentialRef);
+    const missing = await failedText(() =>
+      host.chat("B", { model: "gemini-helium-high", messages: [{ role: "user", content: "missing secret" }] }),
+    );
+    expect(missing.failed).toBe(true);
+    expect(host.upstream.generateCalls.length).toBe(0);
+  }
+  {
+    const host = await createFakeHost();
+    host.upstream.setModelsResponse("A", availableModelsRaw(["gemini-helium-high"]));
+    const authB = host.authRecord("B");
+    host.secretStore.map.get(authB.credentialRef)!.expiresAt = T - 1000;
+    const expired = await failedText(() =>
+      host.chat("B", { model: "gemini-helium-high", messages: [{ role: "user", content: "expired secret" }] }),
+    );
+    expect(expired.failed).toBe(true);
+    expect(host.upstream.generateCalls.length).toBe(0);
+  }
+
+  // A cached catalog from project-A must not be reused after the same
+  // account/version's project changes to project-B.
+  {
+    const host = await createFakeHost();
+    host.upstream.setModelsResponse("A", availableModelsRaw(["gemini-old-only"]));
+    const oldModels = await host.models("A");
+    expect(Object.keys(oldModels)).toContain("gemini-old-only");
+    host.upstream.setModelsResponse("A", availableModelsRaw(["gemini-new-only"]));
+    const authA = host.authRecord("A");
+    host.authFile.get("A")!.project = "project-B";
+    host.secretStore.map.get(authA.credentialRef)!.project = "project-B";
+    const response = await host.chat("A", {
+      model: "gemini-new-only",
+      messages: [{ role: "user", content: "new project" }],
+    });
+    expect(response.status).toBe(200);
+    expect(host.upstream.generateCalls.at(-1)?.project).toBe("project-B");
+    expect(host.upstream.generateCalls.at(-1)?.model).toBe("gemini-new-only");
   }
 });
 
@@ -833,6 +992,88 @@ test("A10 skips refresh with time left and discards late refresh results after r
     );
     expect(oldResult.failed).toBe(true);
   }
+
+  // Model discovery in flight when the account is signed out must not
+  // publish a successful catalog response afterwards.
+  {
+    const host = await createFakeHost({ accounts: [accountSeed("A", { expires: T + 60_000 }), accountSeed("B")] });
+    host.upstream.setModelsResponse("A", availableModelsRaw(["gemini-helium-high"]));
+    const gate = deferred<void>();
+    let fetchStarted = false;
+    host.upstream.setModelsHandler("A", async () => {
+      fetchStarted = true;
+      await gate.promise;
+      return jsonResponse(availableModelsRaw(["gemini-helium-high"]));
+    });
+    const pending = host.models("A", { refresh: true });
+    pending.catch(() => undefined);
+    await waitUntil(() => fetchStarted, 1500, "model discovery in flight");
+    host.signOut("A");
+    gate.resolve();
+    const outcome = await pending.then(
+      () => ({ ok: true }),
+      () => ({ ok: false }),
+    );
+    expect(outcome.ok).toBe(false);
+  }
+
+  // Direct auth.refresh (not via loader) with logout in flight must not
+  // rewrite the vault after the account is gone.
+  {
+    const host = await createFakeHost({ accounts: [accountSeed("A", { expires: T + 60_000 }), accountSeed("B")] });
+    const oldAuth = host.authRecord("A");
+    const beforeSecret = JSON.stringify(host.secretStore.map.get(oldAuth.credentialRef));
+    host.upstream.setRefreshDelay("A", 60);
+    const pending = host.fresh("A", { force: true });
+    pending.catch(() => undefined);
+    await waitUntil(() => host.upstream.refreshCalls.length === 1, 1500, "direct refresh in flight");
+    host.signOut("A");
+    await pending.catch(() => undefined);
+    await new Promise((resolve) => setTimeout(resolve, 60));
+    expect(host.authFile.has("A")).toBe(false);
+    expect(JSON.stringify(host.secretStore.map.get(oldAuth.credentialRef))).toBe(beforeSecret);
+  }
+
+  // Cross-account rollback: after B's rotation is unconfirmed, signing A out
+  // must not roll B's vault entry back to its old refresh token.
+  {
+    const host = await createFakeHost({
+      accounts: [accountSeed("A", { expires: T + 60_000 }), accountSeed("B", { expires: T + 60_000 })],
+    });
+    const oldAuthA = host.authRecord("A");
+    const oldAuthB = host.authRecord("B");
+    const oldBSecret = JSON.stringify(host.secretStore.map.get(oldAuthB.credentialRef));
+    const refreshedA = await host.fresh("A", { force: true });
+    expect(refreshedA.expires).toBeGreaterThan(T + 60_000);
+    const refreshedB = await host.fresh("B", { force: true });
+    expect(refreshedB.expires).toBeGreaterThan(T + 60_000);
+    const newBSecret = host.secretStore.map.get(oldAuthB.credentialRef);
+    expect(JSON.stringify(newBSecret)).not.toBe(oldBSecret);
+    expect(newBSecret?.refreshToken).toBe(host.upstream.account("B").refreshToken);
+    const oldLoaderA = await host.loader("A", { skipFresh: true });
+    host.signOut("A");
+    const oldResult = await failedText(() =>
+      oldLoaderA.fetch("https://omnigravity.invalid/v1/chat/completions", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ model: "gemini-helium-high", messages: [{ role: "user", content: "logout A" }] }),
+      }),
+    );
+    expect(oldResult.failed).toBe(true);
+    await new Promise((resolve) => setTimeout(resolve, 30));
+    expect(JSON.stringify(host.secretStore.map.get(oldAuthB.credentialRef))).toBe(JSON.stringify(newBSecret));
+    const aAfter = host.secretStore.map.get(oldAuthA.credentialRef);
+    const oldARefresh = accountSeed("A").refreshToken;
+    const newARefresh = host.upstream.account("A").refreshToken;
+    expect(aAfter?.refreshToken === oldARefresh || aAfter?.refreshToken === newARefresh).toBe(true);
+    // B still loads its rotated credential and can infer.
+    const responseB = await host.chat("B", {
+      model: "gemini-helium-high",
+      messages: [{ role: "user", content: "B after A logout" }],
+    });
+    expect(responseB).toBeInstanceOf(Response);
+    expect(host.upstream.generateCalls.at(-1)?.accessToken).toBe(newBSecret?.accessToken);
+  }
 });
 
 test("A11 marks invalid_grant and explicit revocation as sign-in expired and never sends the known-invalid credential", async () => {
@@ -916,6 +1157,7 @@ test("A12 treats refresh timeout/5xx as temporary, keeps login and backoff, and 
     refreshToken: accountSeed("A").refreshToken,
     expiresAt: T - 1000,
     subject: "subject-other",
+    project: "project-other",
     authVersion: "v9",
   });
   const mismatch = await failedText(() =>
@@ -1023,6 +1265,8 @@ test("A13 fails closed when the secret store is unavailable, read-only, plaintex
       refreshToken: "old-refresh",
       expiresAt: T + 3600_000,
       authVersion: "v1",
+      subject: "subject-A",
+      project: "project-A",
     });
     const originalGet = store.get.bind(store);
     let raced = false;
@@ -1049,6 +1293,38 @@ test("A13 fails closed when the secret store is unavailable, read-only, plaintex
     expect(store.map.get(ref)?.accessToken).toBe("new-v2-access");
     expect(store.map.get(ref)?.authVersion).toBe("v2");
   }
+
+  // Two concurrent conditional updates against the same version: exactly one
+  // may win; the other must observe the new version and return false.
+  {
+    const store = new FakeSecretStore();
+    const ref = "concurrent-race-ref";
+    store.seed(ref, {
+      accessToken: "old-access",
+      refreshToken: "old-refresh",
+      expiresAt: T + 3600_000,
+      authVersion: "v1",
+      subject: "subject-A",
+      project: "project-A",
+    });
+    const vault = createCredentialVault(store);
+    const first = vault.updateIfVersion(ref, "v1", {
+      accessToken: "new-access-1",
+      refreshToken: "new-refresh-1",
+      expiresAt: T + 3600_000,
+    });
+    const second = vault.updateIfVersion(ref, "v1", {
+      accessToken: "new-access-2",
+      refreshToken: "new-refresh-2",
+      expiresAt: T + 3600_000,
+    });
+    const results = await Promise.all([first, second]);
+    expect(results.filter(Boolean).length).toBe(1);
+    const final = store.map.get(ref);
+    expect(final?.authVersion).toBe("v1");
+    expect(final?.accessToken === "new-access-1" || final?.accessToken === "new-access-2").toBe(true);
+    expect(final?.refreshToken === "new-refresh-1" || final?.refreshToken === "new-refresh-2").toBe(true);
+  }
 });
 
 test("A14 invalidates a signed-out account's credential, catalog, quota, cooldown and tool state without affecting B", async () => {
@@ -1064,19 +1340,16 @@ test("A14 invalidates a signed-out account's credential, catalog, quota, cooldow
   await host.chat("A", { model: "gemini-old-only", messages: [{ role: "user", content: "before logout" }] });
   const oldAuth = host.authRecord("A");
   const oldLoader = await host.loader("A");
+  const bAuth = host.authRecord("B");
+  const bSecretBefore = JSON.stringify(host.secretStore.map.get(bAuth.credentialRef));
   const generateBefore = host.upstream.generateCalls.length;
   host.signOut("A");
   expect(host.authFile.has("A")).toBe(false);
   await expect(host.models("A")).rejects.toThrow();
   await expect(host.chat("A", { model: "gemini-old-only", messages: [{ role: "user", content: "fixed A" }] })).rejects.toThrow();
-  const oldAuthResult = await failedText(() =>
-    host.chat(
-      "A",
-      { model: "gemini-old-only", messages: [{ role: "user", content: "old auth" }] },
-      { authOverride: oldAuth, skipFresh: true },
-    ),
-  );
-  expect(oldAuthResult.failed).toBe(true);
+  // Real host.js authCopy(key) returns undefined after logout. Observe the
+  // logout through the old loader first; the plugin must then reject both
+  // the old loader and a stale host-delivered copy of the old record.
   const oldLoaderResult = await failedText(() =>
     oldLoader.fetch("https://omnigravity.invalid/v1/chat/completions", {
       method: "POST",
@@ -1085,6 +1358,14 @@ test("A14 invalidates a signed-out account's credential, catalog, quota, cooldow
     }),
   );
   expect(oldLoaderResult.failed).toBe(true);
+  const oldAuthResult = await failedText(() =>
+    host.chat(
+      "A",
+      { model: "gemini-old-only", messages: [{ role: "user", content: "old auth" }] },
+      { authOverride: oldAuth, skipFresh: true },
+    ),
+  );
+  expect(oldAuthResult.failed).toBe(true);
   expect(host.upstream.generateCalls.length).toBe(generateBefore);
 
   const modelsB = await host.models("B");
@@ -1092,6 +1373,7 @@ test("A14 invalidates a signed-out account's credential, catalog, quota, cooldow
   const responseB = await host.chat("B", { model: "gemini-helium-high", messages: [{ role: "user", content: "B still works" }] });
   expect(responseB).toBeInstanceOf(Response);
   expect(host.upstream.generateCalls.at(-1)?.accountId).toBe("B");
+  expect(JSON.stringify(host.secretStore.map.get(bAuth.credentialRef))).toBe(bSecretBefore);
 
   host.upstream.setModelsResponse("A", {
     models: { "gemini-helium-high": { displayName: "Gemini Helium (High)" } },
@@ -1102,10 +1384,18 @@ test("A14 invalidates a signed-out account's credential, catalog, quota, cooldow
   expect(started.ok).toBe(true);
   const finished = await host.completeCallback(started.session!, { code });
   expect(finished.ok).toBe(true);
-  const newAuth = host.authRecord("A");
+  // B still occupies its slot; freshKey allocates the provider's free first
+  // slot ("omnigravity") for the re-signed-in A rather than assuming "A".
+  const newSlot = finished.savedAccountId;
+  expect(newSlot).toBeTruthy();
+  expect(newSlot).not.toBe("A");
+  expect(newSlot === PROVIDER_ID || newSlot!.startsWith(`${PROVIDER_ID}#`)).toBe(true);
+  expect(Array.from(host.authFile.keys()).sort()).toEqual(["B", newSlot!].sort());
+  const newAuth = host.authRecord(newSlot!);
+  expect(newAuth.subject).toBe(oldAuth.subject);
   expect(newAuth.authVersion).not.toBe(oldAuth.authVersion);
   expect(newAuth.credentialRef).not.toBe(oldAuth.credentialRef);
-  const modelsAfter = await host.models("A");
+  const modelsAfter = await host.models(newSlot!);
   expect(Object.keys(modelsAfter)).toContain("gemini-helium-high");
   expect(Object.keys(modelsAfter)).not.toContain("gemini-old-only");
   const oldLoaderAfter = await failedText(() =>
@@ -1116,12 +1406,94 @@ test("A14 invalidates a signed-out account's credential, catalog, quota, cooldow
     }),
   );
   expect(oldLoaderAfter.failed).toBe(true);
-  const responseA = await host.chat("A", { model: "gemini-helium-high", messages: [{ role: "user", content: "new A" }] });
+  const responseA = await host.chat(newSlot!, { model: "gemini-helium-high", messages: [{ role: "user", content: "new A" }] });
   expect(responseA).toBeInstanceOf(Response);
   expect(host.upstream.generateCalls.at(-1)?.accountId).toBe("A");
   expect(host.upstream.generateCalls.at(-1)?.accessToken).toBe(
     host.secretStore.map.get(newAuth.credentialRef)?.accessToken,
   );
+  expect(JSON.stringify(host.secretStore.map.get(bAuth.credentialRef))).toBe(bSecretBefore);
+
+  // Empty host: sequential real sign-ins for two distinct subjects keep both
+  // accounts in the provider's own and a fresh "#" slot.
+  {
+    const upstream = new FakeUpstream([accountSeed("A"), accountSeed("B")]);
+    const emptyHost = await createFakeHost({ upstream, accounts: [] });
+    const firstCode = upstream.issueCode("A", "code-empty-A");
+    const firstStarted = await emptyHost.signIn();
+    expect(firstStarted.ok).toBe(true);
+    const firstFinished = await emptyHost.completeCallback(firstStarted.session!, { code: firstCode });
+    expect(firstFinished.ok).toBe(true);
+    expect(firstFinished.savedAccountId).toBe(PROVIDER_ID);
+    const secondCode = upstream.issueCode("B", "code-empty-B");
+    const secondStarted = await emptyHost.signIn();
+    expect(secondStarted.ok).toBe(true);
+    const secondFinished = await emptyHost.completeCallback(secondStarted.session!, { code: secondCode });
+    expect(secondFinished.ok).toBe(true);
+    expect(secondFinished.savedAccountId).toBeTruthy();
+    expect(secondFinished.savedAccountId).not.toBe(firstFinished.savedAccountId);
+    expect(secondFinished.savedAccountId!.startsWith(`${PROVIDER_ID}#`)).toBe(true);
+    expect(emptyHost.authFile.size).toBe(2);
+    expect(Array.from(emptyHost.authFile.values()).map((auth) => auth.subject).sort()).toEqual([
+      "subject-A",
+      "subject-B",
+    ]);
+  }
+
+  // Empty host: signing the same subject in again deduplicates into the
+  // existing slot (settle), leaving one account.
+  {
+    const upstream = new FakeUpstream([accountSeed("A")]);
+    const dedupHost = await createFakeHost({ upstream, accounts: [] });
+    for (const [index, codeName] of ["code-dedup-1", "code-dedup-2"].entries()) {
+      const code = upstream.issueCode("A", codeName);
+      const started = await dedupHost.signIn();
+      expect(started.ok).toBe(true);
+      const finished = await dedupHost.completeCallback(started.session!, { code });
+      expect(finished.ok).toBe(true);
+      expect(finished.savedAccountId).toBe(PROVIDER_ID);
+      expect(dedupHost.authFile.size).toBe(1);
+      expect(dedupHost.authRecord(PROVIDER_ID).subject).toBe("subject-A");
+      expect(index === 0 || dedupHost.authRecord(PROVIDER_ID).authVersion !== "v1").toBe(true);
+    }
+  }
+
+  // Occupied provider slot: signInKey/freshKey allocate a "#" slot and
+  // callback auth.set runs under that async account scope.
+  {
+    const seededC = accountSeed("C", { id: PROVIDER_ID, subject: "subject-C" });
+    const upstream = new FakeUpstream([seededC, accountSeed("A")]);
+    const slotHost = await createFakeHost({ upstream, accounts: [seededC] });
+    const code = upstream.issueCode("A", "code-slot-A");
+    const started = await slotHost.signIn();
+    expect(started.ok).toBe(true);
+    const session = started.session!;
+    expect(session.scopeKey.startsWith(`${PROVIDER_ID}#`)).toBe(true);
+    const finished = await slotHost.completeCallback(session, { code });
+    expect(finished.ok).toBe(true);
+    expect(finished.savedAccountId).toBe(session.scopeKey);
+    expect(slotHost.authRecord(session.scopeKey).subject).toBe("subject-A");
+    expect(slotHost.authFile.has(PROVIDER_ID)).toBe(true);
+    expect(slotHost.authFile.size).toBe(2);
+    const setForA = slotHost.authSetCalls.filter((call) => call.body.subject === "subject-A");
+    expect(setForA.length).toBeGreaterThan(0);
+    for (const call of setForA) expect(call.key).toBe(session.scopeKey);
+  }
+
+  // Host-side callback save failure must not report success or publish the
+  // account record.
+  {
+    const upstream = new FakeUpstream([accountSeed("A")]);
+    const saveFailHost = await createFakeHost({ upstream, accounts: [], hostSaveRefused: true });
+    const code = upstream.issueCode("A", "code-save-fail");
+    const started = await saveFailHost.signIn();
+    expect(started.ok).toBe(true);
+    const finished = await saveFailHost.completeCallback(started.session!, { code });
+    expect(finished.ok).toBe(false);
+    expect(`${finished.error ?? ""}`).toMatch(/save|write|refus|保存/i);
+    expect(saveFailHost.authFile.size).toBe(0);
+    expect(saveFailHost.accounts.size).toBe(0);
+  }
 });
 
 test("A15 reauthorizes the same subject in an empty cloud volume and works after the local machine is gone", async () => {

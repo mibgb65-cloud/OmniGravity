@@ -888,6 +888,7 @@ test("R12 classifies 400/401/403/404/policy/unknown 429/shared limit/5xx/transpo
     { name: "unknown-429", status: 429, body: { error: { message: "too many requests private-sentinel" } }, expectedStatus: 429, expectedCode: "upstream_rate_limited" },
     { name: "shared-project", status: 429, body: { error: { message: "Quota exceeded for quota metric 'Generate Content API requests per minute' private-sentinel" } }, expectedStatus: 429, expectedCode: "project_rate_limited" },
     { name: "shared-project-reset", status: 429, body: { error: { message: "shared project quota will reset after 2m private-sentinel" } }, expectedStatus: 429, expectedCode: "project_rate_limited" },
+    { name: "429-policy-with-quota-reset", status: 429, body: { error: { message: "Request blocked by safety policy; Quota will reset after 5m private-sentinel" } }, expectedStatus: 429, expectedCode: "policy_rejected" },
     { name: "503", status: 503, body: { error: { message: "unavailable private-sentinel" } }, expectedStatus: 503, expectedCode: "upstream_unavailable" },
     { name: "transport", status: 0, fault: true, expectedStatus: 502, expectedCode: "upstream_result_unknown" },
   ];
@@ -935,6 +936,133 @@ test("R12 classifies 400/401/403/404/policy/unknown 429/shared limit/5xx/transpo
   expect(sharedResult.attempts.map((attempt) => attempt.accountId)).toEqual(["A"]);
   expect(errorOf(sharedResult).code).toBe("project_rate_limited");
   expect(sharedHost.upstream.generateCalls.map((call) => call.accountId)).toEqual(["A"]);
+
+  // 429 policy refusal mixed with "Quota will reset after" must not cool A or
+  // switch to B.
+  {
+    const host = await createFakeHost();
+    host.upstream.setModelsResponse("A", availableModelsRaw(["gemini-helium-high"]));
+    host.upstream.setModelsResponse("B", availableModelsRaw(["gemini-helium-high"]));
+    host.upstream.setGenerateHandler("A", () =>
+      errorJson(
+        429,
+        { error: { message: "Request blocked by safety policy; Quota will reset after 5m" } },
+        { "retry-after": "300" },
+      ),
+    );
+    host.upstream.setGenerateHandler("B", () =>
+      jsonResponse({ response: { candidates: [{ content: { parts: [{ text: "should not run" }] }, finishReason: "STOP" }] } }),
+    );
+    const wired = await wireSimulatedScheduler(host, { accountIds: ["A", "B"] });
+    const result = await wired.scheduler.run({
+      request: makeRequest("gemini-helium-high"),
+      accounts: wired.accounts,
+      config: { mode: "queue" },
+    });
+    expect(result.ok).toBe(false);
+    expect(result.attempts.map((attempt) => attempt.accountId)).toEqual(["A"]);
+    expect(errorOf(result).category).toBe("policy");
+    expect(errorOf(result).code).toBe("policy_rejected");
+    expect(wired.cooldowns.get("A", "gemini-helium-high")).toBeUndefined();
+    expect(host.upstream.generateCalls.map((call) => call.accountId)).toEqual(["A"]);
+  }
+
+  // A 429 account-limit body split across chunks is read completely and may
+  // fail over once; an oversized/truncated body is bounded and must not
+  // misclassify a marker that lies past the read cap.
+  {
+    const splitHost = await createFakeHost();
+    splitHost.upstream.setModelsResponse("A", availableModelsRaw(["gemini-helium-high"]));
+    const splitBody = JSON.stringify({ error: { message: "You have exhausted your capacity. Quota will reset after 90s" } });
+    const encoder = new TextEncoder();
+    const parts = [splitBody.slice(0, 12), splitBody.slice(12, 55), splitBody.slice(55)];
+    splitHost.upstream.setGenerateHandler("A", () => {
+      const stream = new ReadableStream<Uint8Array>({
+        async start(controller) {
+          for (const part of parts) {
+            await new Promise((resolve) => setTimeout(resolve, 5));
+            controller.enqueue(encoder.encode(part));
+          }
+          controller.close();
+        },
+      });
+      return new Response(stream, { status: 429, headers: { "content-type": "application/json", "retry-after": "90" } });
+    });
+    const splitResponse = await splitHost.chat("A", makeRequest("gemini-helium-high"));
+    expect(splitResponse.status).toBe(429);
+    expect(splitResponse.headers.get("retry-after")).toBe("90");
+    const splitJson = (await splitResponse.json()) as { error?: { code?: string } };
+    expect(splitJson.error?.code).toBe("account_rate_limited");
+  }
+  {
+    const policyHost = await createFakeHost({ pluginOptions: { requestTimeoutMs: 500 } });
+    policyHost.upstream.setModelsResponse("A", availableModelsRaw(["gemini-helium-high"]));
+    const encoder = new TextEncoder();
+    let pulls = 0;
+    let cancelled = false;
+    policyHost.upstream.setGenerateHandler("A", () => {
+      const padding = "p".repeat(64 * 1024);
+      const body = JSON.stringify({
+        error: {
+          message: `Request blocked by safety policy ${padding} Quota will reset after 5m`,
+        },
+      });
+      const stream = new ReadableStream<Uint8Array>({
+        pull(controller) {
+          pulls += 1;
+          if (pulls > 8) {
+            controller.close();
+            return;
+          }
+          controller.enqueue(encoder.encode(body.slice((pulls - 1) * 64 * 1024, pulls * 64 * 1024)));
+        },
+        cancel() {
+          cancelled = true;
+        },
+      });
+      return new Response(stream, { status: 429, headers: { "content-type": "application/json" } });
+    });
+    const policyResponse = await policyHost.chat("A", makeRequest("gemini-helium-high"));
+    expect(policyResponse.status).toBe(429);
+    const policyJson = (await policyResponse.json()) as { error?: { code?: string } };
+    expect(policyJson.error?.code).toBe("policy_rejected");
+    expect(pulls).toBeLessThan(8);
+    await waitUntil(() => cancelled, 1000, "truncated 429 body cancelled");
+  }
+  {
+    const truncatedHost = await createFakeHost({ pluginOptions: { requestTimeoutMs: 500 } });
+    truncatedHost.upstream.setModelsResponse("A", availableModelsRaw(["gemini-helium-high"]));
+    const encoder = new TextEncoder();
+    truncatedHost.upstream.setModelsResponse("B", availableModelsRaw(["gemini-helium-high"]));
+    let pulls = 0;
+    let cancelled = false;
+    truncatedHost.upstream.setGenerateHandler("A", () => {
+      const padding = "p".repeat(64 * 1024);
+      const body = JSON.stringify({
+        error: { message: `${padding} Quota will reset after 5m` },
+      });
+      const stream = new ReadableStream<Uint8Array>({
+        pull(controller) {
+          pulls += 1;
+          if (pulls > 8) {
+            controller.close();
+            return;
+          }
+          controller.enqueue(encoder.encode(body.slice((pulls - 1) * 64 * 1024, pulls * 64 * 1024)));
+        },
+        cancel() {
+          cancelled = true;
+        },
+      });
+      return new Response(stream, { status: 429, headers: { "content-type": "application/json", "retry-after": "300" } });
+    });
+    const truncatedResponse = await truncatedHost.chat("A", makeRequest("gemini-helium-high"));
+    expect(truncatedResponse.status).toBe(429);
+    const truncatedJson = (await truncatedResponse.json()) as { error?: { code?: string } };
+    expect(truncatedJson.error?.code).toBe("upstream_rate_limited");
+    expect(pulls).toBeLessThan(8);
+    await waitUntil(() => cancelled, 1000, "oversized 429 body cancelled");
+  }
 });
 
 test("R13 never replays an accepted 200 response or retries after cancellation", async () => {

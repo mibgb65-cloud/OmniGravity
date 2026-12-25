@@ -1,3 +1,4 @@
+import { AsyncLocalStorage } from "node:async_hooks";
 import { OmniGravityPlugin } from "../../src/index";
 import type { MagpiePluginInput } from "../../src/index";
 import { FIXED_ENDPOINTS, PROVIDER_API, PROVIDER_ID, PROVIDER_NAME, PROVIDER_NPM } from "../../src/config";
@@ -43,6 +44,7 @@ export interface FakeHostOptions {
   accounts?: AccountSeed[];
   loadTwice?: boolean;
   authWriteRefused?: boolean;
+  hostSaveRefused?: boolean;
   pluginOptions?: Record<string, unknown>;
   settingsReadError?: boolean;
 }
@@ -117,8 +119,9 @@ export class FakeMagpieHost {
   readonly settings: Record<string, unknown>;
   readonly providerOptions: Record<string, boolean>;
   private authWriteRefused: boolean;
+  private hostSaveRefused: boolean;
   private settingsReadError: boolean;
-  private activeAccountId?: string;
+  private readonly scope = new AsyncLocalStorage<{ provider: string; key: string }>();
   private readonly client: NonNullable<MagpiePluginInput["client"]>;
   private readonly logger: Logger;
   private readonly renewals = new Map<string, Promise<AuthRecord>>();
@@ -139,6 +142,7 @@ export class FakeMagpieHost {
     for (const seed of seeds) this.upstream.registerAccount(seed);
     this.secretStore = options.secretStore ?? new FakeSecretStore();
     this.authWriteRefused = options.authWriteRefused ?? false;
+    this.hostSaveRefused = options.hostSaveRefused ?? false;
     this.providerOptions = { ...(options.providerOptions ?? {}) };
     this.settingsReadError = options.settingsReadError ?? false;
     this.pluginOptions = this.settingsReadError
@@ -236,7 +240,7 @@ export class FakeMagpieHost {
       credentialRef: seed.credentialRef,
       expires: seed.expires,
       subject: seed.subject,
-      accountId: seed.id,
+      accountId: seed.subject,
       email: seed.email,
       project: seed.project,
       plan: seed.plan,
@@ -256,6 +260,9 @@ export class FakeMagpieHost {
       accessToken: seed.accessToken,
       refreshToken: seed.refreshToken,
       expiresAt: seed.expires,
+      authVersion: seed.authVersion,
+      subject: seed.subject,
+      project: seed.project,
     });
   }
 
@@ -269,16 +276,40 @@ export class FakeMagpieHost {
     }
   }
 
+  private providerOf(key: string): string {
+    return key.split("#")[0];
+  }
+
+  private accountsOf(provider = PROVIDER_ID): string[] {
+    return Array.from(this.authFile.keys())
+      .filter((key) => key === provider || key.startsWith(`${provider}#`))
+      .sort((a, b) => (a === provider ? -1 : b === provider ? 1 : a < b ? -1 : a > b ? 1 : 0));
+  }
+
+  private freshKey(provider = PROVIDER_ID): string {
+    if (!this.authFile.has(provider)) return provider;
+    for (;;) {
+      const key = `${provider}#${Math.random().toString(36).slice(2, 8)}`;
+      if (!this.authFile.has(key)) return key;
+    }
+  }
+
+  private signInKey(provider: string, account?: string): string {
+    if (account && account !== "new" && this.providerOf(account) === provider) return account;
+    return this.freshKey(provider);
+  }
+
   private keyFor(id: string): string {
-    return this.activeAccountId && id === PROVIDER_ID ? this.activeAccountId : id;
+    const current = this.scope.getStore();
+    return current && current.provider === id ? current.key : id;
   }
 
   private makeClient(): NonNullable<MagpiePluginInput["client"]> {
-    return {
+    const client = {
       auth: {
         // host.js auth.set replaces the record at keyFor(id) and has side
         // effects; it is not a preflight check and returns {data:true}.
-        set: async ({ path, body }) => {
+        set: async ({ path, body }: { path?: { id?: string }; body?: Record<string, unknown> }) => {
           if (this.authWriteRefused) throw new Error("auth store write refused");
           const id = path?.id;
           if (typeof id === "string" && body && typeof body === "object") {
@@ -296,8 +327,22 @@ export class FakeMagpieHost {
           this.authGetCalls.push({ pathId: input?.path?.id ?? "" });
           return { data: undefined };
         },
+        // host.js lock({path:{id}}, fn) runs fn(stored) holding the
+        // account's renewal lock; stored is the current record or undefined.
+        lock: async (
+          input: { path?: { id?: string } } | undefined,
+          fn: (stored: AuthRecord | undefined) => unknown,
+        ) => {
+          if (typeof fn !== "function") throw new TypeError("auth.lock takes a function to run");
+          const id = input?.path?.id;
+          if (typeof id !== "string") return fn(undefined);
+          const key = this.keyFor(id);
+          const current = this.authFile.get(key);
+          return fn(current ? structuredClone(current) : undefined);
+        },
       },
     };
+    return client as unknown as NonNullable<MagpiePluginInput["client"]>;
   }
 
   async loadTwice(): Promise<PluginHooks[]> {
@@ -333,13 +378,7 @@ export class FakeMagpieHost {
   }
 
   private async runInAccount<T>(accountId: string, fn: () => Promise<T> | T): Promise<T> {
-    const previous = this.activeAccountId;
-    this.activeAccountId = accountId;
-    try {
-      return await fn();
-    } finally {
-      this.activeAccountId = previous;
-    }
+    return this.scope.run({ provider: PROVIDER_ID, key: accountId }, fn);
   }
 
   private oauthMethod(): Record<string, unknown> {
@@ -361,14 +400,21 @@ export class FakeMagpieHost {
       if (options.signal.aborted) controller.abort();
       else options.signal.addEventListener("abort", () => controller.abort(), { once: true });
     }
+    // host.js authorize(): signInKey chooses the target slot before the
+    // plugin runs, and the whole sign-in step runs inside that account scope.
+    const targetKey = this.signInKey(PROVIDER_ID, options.account);
+    const existingAccount =
+      options.account && options.account !== "new" ? this.authFile.get(options.account) : undefined;
     let raw: Record<string, unknown>;
     try {
       const authorize = method.authorize;
       if (typeof authorize !== "function") return { ok: false, error: "oauth method has no authorize function" };
-      raw = (await authorize(options.inputs ?? {}, {
-        signal: controller.signal,
-        account: options.account ? this.authFile.get(options.account) : undefined,
-      })) as Record<string, unknown>;
+      raw = (await this.runInAccount(targetKey, () =>
+        authorize(options.inputs ?? {}, {
+          signal: controller.signal,
+          account: existingAccount,
+        }),
+      )) as Record<string, unknown>;
     } catch (error) {
       return this.errorOutcome(error);
     }
@@ -408,7 +454,7 @@ export class FakeMagpieHost {
       cancel: typeof raw.cancel === "function" ? (raw.cancel as SignInSession["cancel"]) : undefined,
       finished: false,
       cancelled: false,
-      scopeKey: options.account ?? PROVIDER_ID,
+      scopeKey: targetKey,
     };
     return { ok: true, session };
   }
@@ -420,7 +466,58 @@ export class FakeMagpieHost {
     return { ok: false, error: error instanceof Error ? error.message : String(error) };
   }
 
-  private saveSignInResult(result: AuthCallbackResult): string | undefined {
+  private whoOf(auth: Record<string, unknown> | undefined): string {
+    const metadata = auth?.metadata as Record<string, unknown> | undefined;
+    const value = auth?.accountId ?? metadata?.email ?? auth?.email;
+    return typeof value === "string" ? value : "";
+  }
+
+  private secretOf(auth: Record<string, unknown> | undefined): string {
+    const value = auth?.type === "oauth" ? (auth?.refresh ?? auth?.access) : auth?.key;
+    return typeof value === "string" ? value : "";
+  }
+
+  // host.js settle(): match the newly saved sign-in at key against the
+  // provider's other accounts by stable identity/secret and deduplicate it
+  // there, deleting the fresh key; never overwrite a different subject's
+  // first slot.
+  private settleSignIn(key: string): string {
+    const now = this.authFile.get(key) as unknown as Record<string, unknown> | undefined;
+    if (!now) return key;
+    const who = this.whoOf(now);
+    const secret = this.secretOf(now);
+    let into = "";
+    // Test seeds use A/B as provider account keys; settle scans every other
+    // account record, matching host.js's same-account rules.
+    for (const otherKey of Array.from(this.authFile.keys())) {
+      if (otherKey === key) continue;
+      const was = this.authFile.get(otherKey) as unknown as Record<string, unknown> | undefined;
+      if (!was) continue;
+      const other = this.whoOf(now) && this.whoOf(was) && this.whoOf(now) !== this.whoOf(was);
+      const sameWho = Boolean(who) && this.whoOf(was) === who && !other;
+      const sameSecret = Boolean(secret) && this.secretOf(was) === secret;
+      if (!sameWho && !sameSecret) continue;
+      this.authFile.set(otherKey, now as unknown as AuthRecord);
+      this.authFile.delete(key);
+      into = otherKey;
+      break;
+    }
+    const savedKey = into || key;
+    const saved = this.authFile.get(savedKey);
+    if (saved) {
+      this.accounts.set(savedKey, {
+        id: savedKey,
+        subject: saved.subject,
+        enabled: true,
+        authState: "authenticated",
+        removed: false,
+      });
+    }
+    this.removedAccounts.delete(savedKey);
+    return savedKey;
+  }
+
+  private saveSignInResult(result: AuthCallbackResult, key: string): string | undefined {
     if (result.type !== "success") return undefined;
     // host.js keptAs: an OAuth success is kept only with "refresh" or "key"
     // in it, or a non-empty string "access" (kept with an empty refresh).
@@ -430,39 +527,22 @@ export class FakeMagpieHost {
       throw new Error(`${PROVIDER_ID}'s sign-in gave nothing to keep`);
     }
     if (this.authWriteRefused) throw new Error("auth store write refused");
+    if (this.hostSaveRefused) throw new Error("host auth save failed");
     this.noteSecretFields(result);
-    let accountId: string | undefined;
-    if (result.accountId && this.authFile.has(result.accountId)) accountId = result.accountId;
-    if (!accountId) {
-      for (const [key, auth] of this.authFile.entries()) {
-        if (auth.subject === result.subject) {
-          accountId = key;
-          break;
-        }
-      }
-    }
-    accountId = accountId ?? result.accountId ?? result.subject;
     const { type: _type, provider: _provider, refresh, access, expires, ...extra } = raw;
     const kept: Record<string, unknown> = {
-      ...(typeof refresh === "string" && refresh.length > 0 ? { refresh } : "refresh" in raw ? { refresh } : {}),
+      type: "oauth",
+      ...("refresh" in raw ? { refresh } : {}),
       ...(typeof access === "string" && access.length > 0 ? { access } : {}),
-      expires,
+      ...(expires !== undefined ? { expires } : {}),
       ...extra,
     };
     if (!("refresh" in kept) && typeof kept.access === "string" && kept.access.length > 0) kept.refresh = "";
-    const auth = { type: "oauth", ...kept, accountId } as AuthRecord;
-    this.authFile.set(accountId, auth);
-    if (accountId !== PROVIDER_ID) this.authFile.delete(PROVIDER_ID);
+    // callback save() writes at the sign-in key first (setAuth), then
+    // settle() deduplicates and returns where the account is kept.
+    this.authFile.set(key, kept as unknown as AuthRecord);
     this.authFileWrites += 1;
-    this.accounts.set(accountId, {
-      id: accountId,
-      subject: result.subject,
-      enabled: true,
-      authState: "authenticated",
-      removed: false,
-    });
-    this.removedAccounts.delete(accountId);
-    return accountId;
+    return this.settleSignIn(key);
   }
 
   async finishSession(session: SignInSession, code?: string): Promise<SignInOutcome> {
@@ -477,6 +557,9 @@ export class FakeMagpieHost {
         blockers: result?.type === "failed" ? result.blockers : undefined,
       };
     }
+    const beforeSession = new Map(
+      Array.from(this.authFile.entries()).map(([key, value]) => [key, structuredClone(value)] as const),
+    );
     let result: AuthCallbackResult;
     try {
       result = await withTimeout(
@@ -495,8 +578,10 @@ export class FakeMagpieHost {
     session.finished = true;
     if (result.type === "success") {
       try {
-        session.savedAccountId = this.saveSignInResult(result);
+        session.savedAccountId = this.saveSignInResult(result, session.scopeKey);
       } catch (error) {
+        this.authFile.clear();
+        for (const [key, value] of beforeSession) this.authFile.set(key, value);
         const failed: AuthCallbackResult = { type: "failed", error: error instanceof Error ? error.message : String(error) };
         session.result = failed;
         return { ok: false, error: failed.error, result: failed };
