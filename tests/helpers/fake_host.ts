@@ -187,6 +187,7 @@ export class FakeMagpieHost {
     // runtime so tests stay offline. The Magpie-facing fields below follow
     // host.js's real shape; real-shape contract tests live in real_host.ts.
     const runtime: RuntimeDeps = {
+      host: baseHostCapabilities(),
       now: this.clock.now,
       transport: this.upstream.transport,
       secretStore: this.secretStore,
@@ -206,7 +207,7 @@ export class FakeMagpieHost {
         load: () => true,
         tag: () => true,
         usage: () => true,
-        account: () => PROVIDER_ID,
+        account: (id: string) => this.keyFor(id),
         cardActions: true,
         askedOnlySearches: true,
         chatSearches: true,
@@ -270,6 +271,8 @@ export class FakeMagpieHost {
     if (!body || typeof body !== "object") return;
     const record = body as Record<string, unknown>;
     for (const key of ["access", "accessToken", "refresh", "refreshToken", "clientSecret"]) {
+      // refresh 仅允许公开的随机修订号，不允许任何 OAuth 令牌。
+      if (key === "refresh" && record.refresh === record.revision && /^og-[a-f0-9]{32}$/.test(String(record.refresh))) continue;
       if (typeof record[key] === "string" && record[key].length > 0) {
         this.secretInAuthFile = true;
       }
@@ -557,9 +560,6 @@ export class FakeMagpieHost {
         blockers: result?.type === "failed" ? result.blockers : undefined,
       };
     }
-    const beforeSession = new Map(
-      Array.from(this.authFile.entries()).map(([key, value]) => [key, structuredClone(value)] as const),
-    );
     let result: AuthCallbackResult;
     try {
       result = await withTimeout(
@@ -580,8 +580,6 @@ export class FakeMagpieHost {
       try {
         session.savedAccountId = this.saveSignInResult(result, session.scopeKey);
       } catch (error) {
-        this.authFile.clear();
-        for (const [key, value] of beforeSession) this.authFile.set(key, value);
         const failed: AuthCallbackResult = { type: "failed", error: error instanceof Error ? error.message : String(error) };
         session.result = failed;
         return { ok: false, error: failed.error, result: failed };
@@ -686,7 +684,7 @@ export class FakeMagpieHost {
       try {
         const refresh = this.plugin.auth?.refresh;
         if (typeof refresh !== "function") throw failure("refresh_unavailable", 503, "auth.refresh hook missing");
-        updated = await refresh(structuredClone(before), PROVIDER_ID);
+        updated = await this.runInAccount(accountId, () => refresh(structuredClone(before), PROVIDER_ID));
       } catch (error) {
         if (isPluginError(error) && error.signIn === "expired") {
           if (state) state.authState = "expired";
@@ -700,7 +698,7 @@ export class FakeMagpieHost {
       }
       const current = this.authFile.get(accountId);
       if (!current) return before;
-      if (current.authVersion !== before.authVersion || current.credentialRef !== before.credentialRef) {
+      if (current.refresh !== before.refresh || current.access !== before.access) {
         return structuredClone(current);
       }
       if (updated && typeof updated === "object") {
@@ -751,7 +749,7 @@ export class FakeMagpieHost {
 
   async loader(
     accountId: string,
-    options: { authOverride?: AuthRecord; skipFresh?: boolean } = {},
+    options: { sessionID?: string; authOverride?: AuthRecord; skipFresh?: boolean } = {},
   ): Promise<{ apiKey: string; baseURL: string; fetch: (url: string | URL | Request, init?: RequestInit) => Promise<Response> }> {
     const baseAuth = options.authOverride ?? (options.skipFresh ? this.authRecord(accountId) : await this.fresh(accountId));
     const staleDelivery = options.authOverride !== undefined;
@@ -774,16 +772,22 @@ export class FakeMagpieHost {
     accountId: string,
     url: string | URL | Request,
     init?: RequestInit,
-    options: { authOverride?: AuthRecord; skipFresh?: boolean } = {},
+    options: { sessionID?: string; authOverride?: AuthRecord; skipFresh?: boolean } = {},
   ): Promise<Response> {
     const loader = await this.loader(accountId, options);
-    return loader.fetch(url, init);
+    return this.runInAccount(accountId, async () => {
+      const out = { headers: {} as Record<string, string> };
+      await this.plugin["chat.headers"]?.({ sessionID: options.sessionID ?? "fixture-session", provider: { options: loader } }, out);
+      const headers = new Headers(init?.headers);
+      for (const [key, value] of Object.entries(out.headers)) headers.set(key, value);
+      return loader.fetch(url, { ...init, headers });
+    });
   }
 
   async chat(
     accountId: string,
     request: Record<string, unknown>,
-    options: { authOverride?: AuthRecord; skipFresh?: boolean; headers?: Record<string, string>; signal?: AbortSignal } = {},
+    options: { sessionID?: string; authOverride?: AuthRecord; skipFresh?: boolean; headers?: Record<string, string>; signal?: AbortSignal } = {},
   ): Promise<Response> {
     return this.fetch(
       accountId,

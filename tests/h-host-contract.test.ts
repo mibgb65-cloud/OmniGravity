@@ -84,7 +84,8 @@ test("H02 exposes Magpie hooks that use the passed identity, return standard Res
   const normalCall = host.upstream.generateCalls.at(-1);
   expect(normalCall?.accountId).toBe("A");
   expect(normalCall?.project).toBe("project-A");
-  const currentSecret = host.secretStore.map.get(host.authRecord("A").credentialRef);
+  const login = host.authRecord("A");
+  const currentSecret = host.secretStore.open(login.credentialRef, login.envelope);
   expect(normalCall?.accessToken).toBe(currentSecret?.accessToken);
 
   let sawSignal: AbortSignal | undefined;

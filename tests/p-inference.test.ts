@@ -9,7 +9,7 @@ import {
   parseGenerateResponse,
 } from "../src/inference/response";
 import { transformUpstreamJsonToChat, transformUpstreamToChatSse } from "../src/inference/stream";
-import { SignatureStore } from "../src/inference/tools";
+import { SignatureStore, signatureConversationKey } from "../src/inference/tools";
 import { isPluginError } from "../src/errors";
 import type { PluginError } from "../src/errors";
 import { createFakeHost } from "./helpers/fake_host";
@@ -1286,6 +1286,7 @@ test("P12 rejects orphan, duplicate and unsafe continuations and never borrows s
       name: "weather",
       args: { city: "Beijing" },
       signature,
+      conversationKey: signatureConversationKey("fixture", [{ role: "user", content: "weather in Beijing?" }]),
       expiresAt: T + 3600_000,
     },
   ]);
@@ -1320,6 +1321,7 @@ test("P12 rejects orphan, duplicate and unsafe continuations and never borrows s
       stream: false,
       accountKey: (overrides.accountKey as string) ?? "A",
       signatures: store,
+      sessionKey: "fixture",
       now: (overrides.now as number) ?? T,
     });
 
@@ -1644,7 +1646,7 @@ test("P12 rejects orphan, duplicate and unsafe continuations and never borrows s
       tools: [WEATHER_TOOL],
       messages: [{ role: "user", content: "same prompt" }],
     },
-    { headers: { "x-magpie-session": "ses-1" } },
+    { sessionID: "ses-1" },
   );
   expect(firstSession.status).toBe(200);
   const sessionBefore = sessionHost.upstream.generateCalls.length;
@@ -1664,7 +1666,7 @@ test("P12 rejects orphan, duplicate and unsafe continuations and never borrows s
           { role: "tool", tool_call_id: "call-1", content: '{"temp":20}' },
         ],
       },
-      { headers: { "x-magpie-session": "ses-2" } },
+      { sessionID: "ses-2", headers: { "x-magpie-session": "ses-1" } },
     ),
   );
   expect(crossHeader).toBe(true);
@@ -1692,7 +1694,7 @@ test("P12 rejects orphan, duplicate and unsafe continuations and never borrows s
           { role: "tool", tool_call_id: "call-1", content: '{"temp":20}' },
         ],
       },
-      { headers: { "x-magpie-session": "ses-3" } },
+      { sessionID: "", headers: { "x-magpie-session": "ses-1" } },
     ),
   );
   expect(crossHeaderInline).toBe(true);
@@ -1809,7 +1811,7 @@ test("P12 rejects orphan, duplicate and unsafe continuations and never borrows s
       { expiresAt: T + 3600_000 },
     );
     expect(wildStore.resolve("A", "m", callA, T, "ses-1")).toBeUndefined();
-    expect(wildStore.resolve("A", "m", callA, T)).toBe("sig-wildcard");
+    expect(wildStore.resolve("A", "m", callA, T)).toBeUndefined();
     const sessionOnlyStore = new SignatureStore();
     sessionOnlyStore.remember(
       "A",
@@ -2044,6 +2046,7 @@ test("P15 treats local paths and remote URLs in tool results as plain text witho
         name: "weather",
         args: { city: "Beijing" },
         signature: "sig-p15",
+        conversationKey: signatureConversationKey("fixture", [{ role: "user", content: "check resources" }]),
         expiresAt: T + 3600_000,
       },
     ]);
@@ -2072,6 +2075,7 @@ test("P15 treats local paths and remote URLs in tool results as plain text witho
       stream: false,
       accountKey: "A",
       signatures: store,
+      sessionKey: "fixture",
       now: T,
     });
     const responseStrings = functionResponseStrings(built.envelope);

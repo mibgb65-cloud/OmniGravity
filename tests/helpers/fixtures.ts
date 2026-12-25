@@ -22,7 +22,7 @@ export function accountSeed(id: string, overrides: Partial<AccountSeed> = {}): A
   const authVersion = overrides.authVersion ?? "v1";
   const subject = overrides.subject ?? `subject-${id}`;
   return {
-    id,
+    id: overrides.id ?? id,
     subject,
     email: overrides.email ?? `${id.toLowerCase()}@example.test`,
     project: overrides.project ?? `project-${id}`,

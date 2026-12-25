@@ -580,7 +580,7 @@ test("A07 stores only protected OAuth secrets, uses absolute ms expiry and keeps
   expect(typeof auth.expires).toBe("number");
   expect(auth.expires).toBeGreaterThan(1e12);
   expect(Math.abs(auth.expires - (T + 3600_000))).toBeLessThanOrEqual(5_000);
-  const stored = host.secretStore.map.get(auth.credentialRef);
+  const stored = host.secretStore.open(auth.credentialRef, auth.envelope);
   expect(stored?.accessToken.length ?? 0).toBeGreaterThan(0);
   expect(stored?.refreshToken.length ?? 0).toBeGreaterThan(0);
   expect(stored?.expiresAt).toBe(auth.expires);
@@ -604,7 +604,7 @@ test("A07 stores only protected OAuth secrets, uses absolute ms expiry and keeps
   expect(secondAuth.subject).toBe("subject-A");
   expect(secondAuth.authVersion).not.toBe(firstAuth.authVersion);
   expect(secondAuth.credentialRef).not.toBe(firstAuth.credentialRef);
-  expect(host.secretStore.map.get(secondAuth.credentialRef)?.accessToken.length ?? 0).toBeGreaterThan(0);
+  expect(host.secretStore.open(secondAuth.credentialRef, secondAuth.envelope).accessToken.length ?? 0).toBeGreaterThan(0);
   const oldLoaderResult = await failedText(() =>
     oldLoader.fetch("https://omnigravity.invalid/v1/chat/completions", {
       method: "POST",
@@ -627,7 +627,7 @@ test("A07 stores only protected OAuth secrets, uses absolute ms expiry and keeps
     const firstFinished = await firstHost.completeCallback(firstStarted.session!, { code: firstCode });
     expect(firstFinished.ok).toBe(true);
     const firstAuth = firstHost.authRecord(firstFinished.savedAccountId!);
-    const firstSecret = structuredClone(store.map.get(firstAuth.credentialRef));
+    const firstSecret = structuredClone(store.open(firstAuth.credentialRef, firstAuth.envelope));
 
     const secondHost = await createFakeHost({ upstream, accounts: [], secretStore: store });
     const secondCode = upstream.issueCode("A", "code-restart-2");
@@ -637,8 +637,8 @@ test("A07 stores only protected OAuth secrets, uses absolute ms expiry and keeps
     expect(secondFinished.ok).toBe(true);
     const secondAuth = secondHost.authRecord(secondFinished.savedAccountId!);
     expect(secondAuth.credentialRef).not.toBe(firstAuth.credentialRef);
-    expect(store.map.get(firstAuth.credentialRef)).toEqual(firstSecret);
-    expect(store.map.get(secondAuth.credentialRef)?.accessToken).toBeTruthy();
+    expect(store.open(firstAuth.credentialRef, firstAuth.envelope)).toEqual(firstSecret);
+    expect(store.open(secondAuth.credentialRef, secondAuth.envelope).accessToken).toBeTruthy();
   }
 
   // If a re-login overwrites an existing ref and the host then refuses the
@@ -653,7 +653,7 @@ test("A07 stores only protected OAuth secrets, uses absolute ms expiry and keeps
     const firstFinished = await firstHost.completeCallback(firstStarted.session!, { code: firstCode });
     expect(firstFinished.ok).toBe(true);
     const firstAuth = firstHost.authRecord(firstFinished.savedAccountId!);
-    const firstSecret = structuredClone(store.map.get(firstAuth.credentialRef));
+    const firstSecret = structuredClone(store.open(firstAuth.credentialRef, firstAuth.envelope));
 
     const refusedHost = await createFakeHost({
       upstream,
@@ -668,7 +668,7 @@ test("A07 stores only protected OAuth secrets, uses absolute ms expiry and keeps
     expect(secondFinished.ok).toBe(false);
     expect(`${secondFinished.error ?? ""}`).toMatch(/auth|store|write|refus|保存/i);
     expect(refusedHost.authFile.size).toBe(0);
-    expect(store.map.get(firstAuth.credentialRef)).toEqual(firstSecret);
+    expect(store.open(firstAuth.credentialRef, firstAuth.envelope)).toEqual(firstSecret);
   }
 
   // Cancelling a sign-in while the protected vault write is in flight must
@@ -676,13 +676,13 @@ test("A07 stores only protected OAuth secrets, uses absolute ms expiry and keeps
   {
     const upstream = new FakeUpstream([accountSeed("A")]);
     const host = await createFakeHost({ upstream, accounts: [] });
-    const originalPut = host.secretStore.put.bind(host.secretStore);
+    const originalPut = host.secretStore.seal.bind(host.secretStore);
     const putStarted = deferred<void>();
     const releasePut = deferred<void>();
-    host.secretStore.put = async (ref, value) => {
+    host.secretStore.seal = async (ref, value) => {
       putStarted.resolve();
       await releasePut.promise;
-      await originalPut(ref, value);
+      return originalPut(ref, value);
     };
     const code = upstream.issueCode("A", "code-cancel-put");
     const started = await host.signIn();
@@ -974,14 +974,14 @@ test("A10 skips refresh with time left and discards late refresh results after r
     const newAuth = host.authRecord("A");
     expect(newAuth.authVersion).not.toBe(oldAuth.authVersion);
     expect(newAuth.credentialRef).not.toBe(oldAuth.credentialRef);
-    const newSecret = host.secretStore.map.get(newAuth.credentialRef);
+    const newSecret = host.secretStore.open(newAuth.credentialRef, newAuth.envelope);
     expect(newSecret?.accessToken.length ?? 0).toBeGreaterThan(0);
     await pending.catch(() => undefined);
     await new Promise((resolve) => setTimeout(resolve, 80));
     const finalAuth = host.authRecord("A");
     expect(finalAuth.authVersion).toBe(newAuth.authVersion);
     expect(finalAuth.credentialRef).toBe(newAuth.credentialRef);
-    expect(host.secretStore.map.get(newAuth.credentialRef)?.accessToken).toBe(newSecret?.accessToken);
+    expect(host.secretStore.open(newAuth.credentialRef, newAuth.envelope)?.accessToken).toBe(newSecret?.accessToken);
     expect(host.authFile.size).toBe(2);
     const oldResult = await failedText(() =>
       oldLoader.fetch("https://omnigravity.invalid/v1/chat/completions", {
@@ -1410,7 +1410,7 @@ test("A14 invalidates a signed-out account's credential, catalog, quota, cooldow
   expect(responseA).toBeInstanceOf(Response);
   expect(host.upstream.generateCalls.at(-1)?.accountId).toBe("A");
   expect(host.upstream.generateCalls.at(-1)?.accessToken).toBe(
-    host.secretStore.map.get(newAuth.credentialRef)?.accessToken,
+    host.secretStore.open(newAuth.credentialRef, newAuth.envelope)?.accessToken,
   );
   expect(JSON.stringify(host.secretStore.map.get(bAuth.credentialRef))).toBe(bSecretBefore);
 
@@ -1459,7 +1459,7 @@ test("A14 invalidates a signed-out account's credential, catalog, quota, cooldow
   }
 
   // Occupied provider slot: signInKey/freshKey allocate a "#" slot and
-  // callback auth.set runs under that async account scope.
+  // callback 单次保存，auth.set 预写会提前发布身份。
   {
     const seededC = accountSeed("C", { id: PROVIDER_ID, subject: "subject-C" });
     const upstream = new FakeUpstream([seededC, accountSeed("A")]);
@@ -1475,9 +1475,9 @@ test("A14 invalidates a signed-out account's credential, catalog, quota, cooldow
     expect(slotHost.authRecord(session.scopeKey).subject).toBe("subject-A");
     expect(slotHost.authFile.has(PROVIDER_ID)).toBe(true);
     expect(slotHost.authFile.size).toBe(2);
-    const setForA = slotHost.authSetCalls.filter((call) => call.body.subject === "subject-A");
-    expect(setForA.length).toBeGreaterThan(0);
-    for (const call of setForA) expect(call.key).toBe(session.scopeKey);
+    expect(slotHost.authSetCalls).toHaveLength(0);
+    expect(slotHost.authFileWrites).toBe(1);
+    expect(slotHost.authRecord(PROVIDER_ID).subject).toBe("subject-C");
   }
 
   // Host-side callback save failure must not report success or publish the
@@ -1493,6 +1493,8 @@ test("A14 invalidates a signed-out account's credential, catalog, quota, cooldow
     expect(`${finished.error ?? ""}`).toMatch(/save|write|refus|保存/i);
     expect(saveFailHost.authFile.size).toBe(0);
     expect(saveFailHost.accounts.size).toBe(0);
+    expect(saveFailHost.secretStore.map.size).toBe(0);
+    expect(saveFailHost.authSetCalls).toHaveLength(0);
   }
 });
 
@@ -1514,7 +1516,7 @@ test("A15 reauthorizes the same subject in an empty cloud volume and works after
     const [accountId] = Array.from(host.authFile.keys());
     expect(host.authRecord(accountId).subject).toBe("subject-A");
     const auth = host.authRecord(accountId);
-    const stored = host.secretStore.map.get(auth.credentialRef);
+    const stored = host.secretStore.open(auth.credentialRef, auth.envelope);
     expect(stored?.accessToken).not.toBe(localSentinel);
     expect(JSON.stringify(host.authJson())).not.toContain(localSentinel);
     expect(host.upstream.calls.map((call) => call.bodyText ?? "").join("\n")).not.toContain(localSentinel);
