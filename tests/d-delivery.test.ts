@@ -37,16 +37,39 @@ interface FakeContainerState {
   removed: boolean;
 }
 
+interface OperationEvent {
+  seq: number;
+  kind: string;
+  containerId?: string;
+  detail: string;
+}
+
+// Strict adapter for Magpie v0.1.7582: accepts only real CLI commands and
+// HTTP routes (Dockerfile ENTRYPOINT /magpie, port 3425, /config/magpie,
+// versioned Bun at /config/magpie/runtimes/bun/<v>/magpie-bun). Fictional
+// commands/routes are rejected and recorded instead of succeeding.
 class FakeDockerAdapter implements DockerAdapter {
   readonly imageInfos = new Map<string, DockerImageInfo>();
   readonly volumes = new Map<string, Map<string, string>>();
+  readonly volumeOwners = new Map<string, number>();
   readonly backups = new Map<string, Map<string, string>>();
-  readonly runInputs: Array<{ image: string; mounts: ContainerMount[]; privileged?: boolean; command?: string[] }> = [];
+  readonly backupOwners = new Map<string, number>();
+  readonly runInputs: Array<{
+    image: string;
+    mounts: ContainerMount[];
+    privileged?: boolean;
+    command?: string[];
+    user?: string;
+    entrypoint?: string[];
+  }> = [];
   readonly removed: string[] = [];
   readonly backupsMade: Array<[string, string]> = [];
   readonly restoreCalls: Array<{ target: string; backupId: string }> = [];
+  readonly chownCalls: Array<{ volume: string; uid: number }> = [];
   readonly httpProbes: string[] = [];
   readonly operationKinds: string[] = [];
+  readonly operationEvents: OperationEvent[] = [];
+  readonly rejectedOperations: string[] = [];
   readonly events: string[] = [];
   readonly forbiddenOperations: string[] = [];
   readonly containerStates: FakeContainerState[] = [];
@@ -58,17 +81,41 @@ class FakeDockerAdapter implements DockerAdapter {
   refreshFails = false;
   inferenceFails = false;
   inspectError?: Error;
+  private activeContainerId?: string;
+  private seq = 0;
 
-  seedVolume(name: string, files: Record<string, string>): void {
+  seedVolume(name: string, files: Record<string, string>, owner = 65532): void {
     this.volumes.set(name, new Map(Object.entries(files)));
+    this.volumeOwners.set(name, owner);
   }
 
-  seedBackup(id: string, files: Record<string, string>): void {
+  seedBackup(id: string, files: Record<string, string>, owner = 65532): void {
     this.backups.set(id, new Map(Object.entries(files)));
+    this.backupOwners.set(id, owner);
   }
 
-  private recordKind(kind: string): void {
+  volumeSnapshot(name: string): Record<string, string> {
+    return Object.fromEntries(this.volumes.get(name) ?? []);
+  }
+
+  volumeWritable(name: string): boolean {
+    return this.volumes.has(name) && this.volumeOwners.get(name) === 65532;
+  }
+
+  async chownVolume(name: string, uid: number): Promise<void> {
+    this.chownCalls.push({ volume: name, uid });
+    this.volumeOwners.set(name, uid);
+    this.record("volume-chown", `chown ${uid} ${name}`);
+  }
+
+  private record(kind: string, detail: string, containerId = this.activeContainerId): void {
     if (!this.operationKinds.includes(kind)) this.operationKinds.push(kind);
+    this.seq += 1;
+    this.operationEvents.push({ seq: this.seq, kind, containerId, detail });
+  }
+
+  private reject(detail: string): void {
+    this.rejectedOperations.push(detail);
   }
 
   private checkForbidden(text: string): void {
@@ -89,8 +136,11 @@ class FakeDockerAdapter implements DockerAdapter {
   }
 
   async createVolume(name: string): Promise<void> {
-    if (!this.volumes.has(name)) this.volumes.set(name, new Map());
-    this.recordKind("volume");
+    if (!this.volumes.has(name)) {
+      this.volumes.set(name, new Map());
+      this.volumeOwners.set(name, 65532);
+    }
+    this.record("volume", `create ${name}`);
   }
 
   async runContainer(input: {
@@ -99,6 +149,8 @@ class FakeDockerAdapter implements DockerAdapter {
     env?: Record<string, string>;
     command?: string[];
     privileged?: boolean;
+    user?: string;
+    entrypoint?: string[];
   }): Promise<ContainerHandle> {
     this.runInputs.push(input);
     this.events.push(`run:${input.image}`);
@@ -110,7 +162,10 @@ class FakeDockerAdapter implements DockerAdapter {
     for (const part of input.command ?? []) this.checkForbidden(part);
     const configMount = input.mounts.find((mount) => mount.target === "/config");
     const volumeName = configMount?.source;
-    if (volumeName && !this.volumes.has(volumeName)) this.volumes.set(volumeName, new Map());
+    if (volumeName && !this.volumes.has(volumeName)) {
+      this.volumes.set(volumeName, new Map());
+      this.volumeOwners.set(volumeName, 65532);
+    }
     const volume = volumeName ? this.volumes.get(volumeName)! : new Map<string, string>();
     const state: FakeContainerState = {
       id: `container-${this.containerStates.length + 1}`,
@@ -120,15 +175,27 @@ class FakeDockerAdapter implements DockerAdapter {
       removed: false,
     };
     this.containerStates.push(state);
+    this.activeContainerId = state.id;
+    // Helper container running as root to fix ownership on a restored volume.
+    if (input.command && input.command.includes("chown")) {
+      const target = input.mounts.find((mount) => mount.target === "/config")?.source;
+      if (target) {
+        this.volumeOwners.set(target, 65532);
+        this.chownCalls.push({ volume: target, uid: 65532 });
+        this.record("volume-chown", `chown helper ${target}`, state.id);
+      }
+    }
     const handle: ContainerHandle = {
       id: state.id,
       exec: async (command: string[]) => {
+        this.activeContainerId = state.id;
         this.events.push(`exec:${state.id}:${command.join(" ")}`);
-        return this.execCommand(volume, command);
+        return this.execCommand(state, volume, command);
       },
       logs: async () => {
+        this.activeContainerId = state.id;
         this.events.push(`logs:${state.id}`);
-        this.recordKind("load");
+        this.record("load", `logs ${state.id}`, state.id);
         return this.loadFails ? "OmniGravity failed to load" : "OmniGravity loaded";
       },
       stop: async () => {
@@ -139,105 +206,132 @@ class FakeDockerAdapter implements DockerAdapter {
     return handle;
   }
 
-  private execCommand(volume: Map<string, string>, command: string[]): { code: number; stdout: string; stderr: string } {
+  private magpie(command: string[]): boolean {
+    return command[0] === "/magpie" || command[0] === "magpie";
+  }
+
+  private execCommand(
+    state: FakeContainerState,
+    volume: Map<string, string>,
+    command: string[],
+  ): { code: number; stdout: string; stderr: string } {
     const joined = command.join(" ");
-    const lower = joined.toLowerCase();
     this.checkForbidden(joined);
-    if (command.includes("id") && command.includes("-u")) {
-      this.recordKind("uid");
+    if (command.length === 2 && command[0] === "id" && command[1] === "-u") {
+      this.record("uid", joined, state.id);
       return { code: 0, stdout: String(this.uidOverride ?? 65532), stderr: "" };
     }
-    if (/\/magpie\b/.test(lower) && lower.includes("healthcheck")) {
-      this.recordKind("health");
-      return { code: this.healthStatus === 200 ? 0 : 1, stdout: this.healthStatus === 200 ? "ok" : "", stderr: "" };
-    }
-    if (lower.includes("bun")) {
-      if (lower.includes(" -e ") && lower.includes("refresh")) {
-        return { code: 1, stdout: "", stderr: "bun -e refresh is not a real refresh probe" };
-      }
-      this.recordKind("bun");
+    if (
+      command.length === 2 &&
+      command[1] === "--version" &&
+      /^\/config\/magpie\/runtimes\/bun\/[^/]+\/magpie-bun$/.test(command[0])
+    ) {
+      this.record("bun", joined, state.id);
       return this.hasBun
         ? { code: 0, stdout: "1.5.0", stderr: "" }
-        : { code: 127, stdout: "", stderr: "bun: command not found" };
+        : { code: 127, stdout: "", stderr: "magpie-bun not available" };
     }
-    if (lower.includes("cat") && lower.includes("settings.json")) {
-      this.recordKind("settings");
+    if (this.magpie(command) && command[1] === "healthcheck" && command.length === 2) {
+      this.record("health", joined, state.id);
+      return { code: this.healthStatus === 200 ? 0 : 1, stdout: this.healthStatus === 200 ? "ok" : "", stderr: "" };
+    }
+    if (this.magpie(command) && command[1] === "plugin" && command[2] === "add") {
+      const rest = command.slice(3);
+      if (rest.length !== 1 || rest[0].startsWith("-") || !rest[0].startsWith("/")) {
+        this.reject(`exec:${joined}`);
+        return { code: 2, stdout: "", stderr: "usage: magpie plugin add <name|npm|git|path>" };
+      }
+      this.record("plugin-add", joined, state.id);
+      return { code: 0, stdout: `added ${rest[0]}`, stderr: "" };
+    }
+    if (this.magpie(command) && command[1] === "plugin" && command[2] === "login") {
+      const rest = command.slice(3);
+      const provider = rest.find((arg) => !arg.startsWith("-"));
+      if (provider !== "omnigravity") {
+        this.reject(`exec:${joined}`);
+        return { code: 2, stdout: "", stderr: "magpie plugin login <provider> [<method>]" };
+      }
+      this.record("login", joined, state.id);
+      return this.loginFails
+        ? { code: 1, stdout: "", stderr: "simulated login failed" }
+        : { code: 0, stdout: "signed in omnigravity subject-A", stderr: "" };
+    }
+    if (
+      this.magpie(command) &&
+      command[1] === "provider" &&
+      command[2] === "refresh" &&
+      command[3] === "omnigravity" &&
+      command.length === 4
+    ) {
+      this.record("refresh", joined, state.id);
+      return this.refreshFails
+        ? { code: 1, stdout: "", stderr: "simulated refresh failed" }
+        : { code: 0, stdout: "✓ omnigravity refreshed", stderr: "" };
+    }
+    if (this.magpie(command) && command[1] === "quota") {
+      const rest = command.slice(2);
+      const refreshed = rest[0] === "refresh";
+      const names = rest.filter((arg) => !arg.startsWith("-") && arg !== "refresh");
+      if (!rest.includes("--json") || names.length !== 1 || names[0] !== "omnigravity") {
+        this.reject(`exec:${joined}`);
+        return { code: 2, stdout: "", stderr: "usage: magpie quota [refresh] <provider> [--json]" };
+      }
+      this.record("quota", joined, state.id);
+      if (refreshed) {
+        this.record("refresh", joined, state.id);
+        if (this.refreshFails) return { code: 1, stdout: "", stderr: "simulated refresh failed" };
+      }
+      return {
+        code: 0,
+        stdout: JSON.stringify([
+          {
+            provider: "omnigravity",
+            plan: "Ultra 20x",
+            windows: [{ name: "Gemini Models 5 hours", used: 75, resetsAt: new Date(T + 3600_000).toISOString() }],
+          },
+        ]),
+        stderr: "",
+      };
+    }
+    if (this.magpie(command) && command[1] === "models" && command.length === 2) {
+      this.record("models", joined, state.id);
+      return { code: 0, stdout: "omnigravity/gemini-helium-high\n", stderr: "" };
+    }
+    if (command.length === 2 && command[0] === "cat" && command[1] === "/config/magpie/settings.json") {
+      this.record("settings", joined, state.id);
       const content = volume.get("magpie/settings.json");
       return content === undefined
         ? { code: 1, stdout: "", stderr: "settings missing" }
         : { code: 0, stdout: content, stderr: "" };
     }
-    if (lower.includes("cat") && lower.includes("plugin-auth.json")) {
-      this.recordKind("identity");
+    if (command.length === 2 && command[0] === "cat" && command[1] === "/config/magpie/plugin-auth.json") {
+      this.record("identity", joined, state.id);
       const content = volume.get("magpie/plugin-auth.json");
       return content === undefined
         ? { code: 1, stdout: "", stderr: "identity missing" }
         : { code: 0, stdout: content, stderr: "" };
     }
-    if (lower.includes("ls") && lower.includes("/config")) {
-      this.recordKind("volume");
-      return { code: 0, stdout: "drwx------ 2 65532 65532 /config", stderr: "" };
+    if (
+      (command.length === 3 && command[0] === "ls" && command[1] === "-ld" && command[2] === "/config") ||
+      (command.length === 3 && command[0] === "test" && command[1] === "-w" && command[2] === "/config/magpie")
+    ) {
+      const writable = this.volumeWritable(
+        state.mounts.find((mount) => mount.target === "/config")?.source ?? "",
+      );
+      this.record(command[0] === "test" ? "volume-writable" : "volume", joined, state.id);
+      return { code: writable ? 0 : 1, stdout: writable ? "ok" : "", stderr: writable ? "" : "permission denied" };
     }
-    if (lower.includes("login") || lower.includes("signin")) {
-      this.recordKind("login");
-      return this.loginFails
-        ? { code: 1, stdout: "", stderr: "simulated login failed" }
-        : { code: 0, stdout: JSON.stringify({ type: "success", subject: "subject-A", accountId: "A" }), stderr: "" };
+    if (command[0] === "chown" && command.includes("/config")) {
+      const target = state.mounts.find((mount) => mount.target === "/config")?.source;
+      if (target) {
+        this.volumeOwners.set(target, 65532);
+        this.chownCalls.push({ volume: target, uid: 65532 });
+        this.record("volume-chown", joined, state.id);
+      }
+      return { code: 0, stdout: "", stderr: "" };
     }
-    if (lower.includes("models")) {
-      this.recordKind("models");
-      return { code: 0, stdout: JSON.stringify({ models: ["gemini-helium-high"] }), stderr: "" };
-    }
-    if (lower.includes("quota") || lower.includes("usage")) {
-      this.recordKind("quota");
-      return {
-        code: 0,
-        stdout: JSON.stringify({ plan: "Ultra 20x", windows: [{ name: "Gemini Models 5 hours", used: 75 }] }),
-        stderr: "",
-      };
-    }
-    if (lower.includes("tools")) {
-      this.recordKind("tools");
-      return {
-        code: 0,
-        stdout: JSON.stringify({
-          rounds: 2,
-          tool_calls: [{ id: "call-1", name: "weather", arguments: '{"city":"Beijing"}' }],
-          choices: [{ message: { role: "assistant", content: "done" }, finish_reason: "tool_calls" }],
-        }),
-        stderr: "",
-      };
-    }
-    if (lower.includes("sse")) {
-      this.recordKind("sse");
-      return {
-        code: 0,
-        stdout:
-          'data: {"choices":[{"delta":{"content":"你"},"finish_reason":null}]}\n\n' +
-          'data: {"choices":[{"delta":{"content":"好"},"finish_reason":"stop"}]}\n\n' +
-          "data: [DONE]\n\n",
-        stderr: "",
-      };
-    }
-    if (lower.includes("json") || lower.includes("chat") || lower.includes("infer")) {
-      this.recordKind("json");
-      return this.inferenceFails
-        ? { code: 1, stdout: "", stderr: "simulated inference failed" }
-        : {
-            code: 0,
-            stdout: JSON.stringify({
-              choices: [{ message: { role: "assistant", content: "ok" }, finish_reason: "stop" }],
-            }),
-            stderr: "",
-          };
-    }
-    if (lower.includes("refresh")) {
-      this.recordKind("refresh");
-      return this.refreshFails
-        ? { code: 1, stdout: "", stderr: "simulated refresh failed" }
-        : { code: 0, stdout: JSON.stringify({ refreshed: true, subject: "subject-A", expiresAt: T + 3600_000 }), stderr: "" };
-    }
-    return { code: 127, stdout: "", stderr: `unsupported fake command: ${joined}` };
+    this.reject(`exec:${joined}`);
+    return { code: 127, stdout: "", stderr: `unsupported command: ${joined}` };
   }
 
   async removeContainer(id: string): Promise<void> {
@@ -247,7 +341,7 @@ class FakeDockerAdapter implements DockerAdapter {
     this.events.push(`remove:${id}`);
   }
 
-  async probeHttp(url: string): Promise<{ status: number; body?: string }> {
+  async probeHttp(url: string, init?: RequestInit): Promise<{ status: number; body?: string }> {
     this.httpProbes.push(url);
     this.events.push(`probe:${url}`);
     this.checkForbidden(url);
@@ -255,73 +349,114 @@ class FakeDockerAdapter implements DockerAdapter {
     try {
       parsed = new URL(url);
     } catch {
-      return { status: 400, body: JSON.stringify({ ok: false, error: "invalid url" }) };
+      return { status: 400, body: JSON.stringify({ error: "invalid url" }) };
     }
     const hostname = parsed.hostname.replace(/^\[|\]$/g, "");
     if (hostname !== "127.0.0.1" && hostname !== "localhost" && hostname !== "::1") {
       this.forbiddenOperations.push(`non-loopback:${url}`);
-      return { status: 403, body: JSON.stringify({ ok: false }) };
+      return { status: 403, body: JSON.stringify({ error: "non-loopback denied" }) };
     }
-    const path = parsed.pathname.toLowerCase();
-    const query = parsed.searchParams;
-    if (path.includes("health")) {
-      this.recordKind("health");
-      return { status: this.healthStatus, body: JSON.stringify({ ok: this.healthStatus === 200 }) };
+    const method = (init?.method ?? "GET").toUpperCase();
+    const path = parsed.pathname;
+    const bodyText = typeof init?.body === "string" ? init.body : "";
+    if (method === "GET" && path === "/") {
+      this.record("health", `GET ${path}`);
+      return { status: this.healthStatus, body: JSON.stringify({ magpie: { ok: this.healthStatus === 200 } }) };
     }
-    if (path.includes("refresh")) {
-      this.recordKind("refresh");
-      return this.refreshFails
-        ? { status: 500, body: JSON.stringify({ refreshed: false, error: "refresh failed" }) }
-        : { status: 200, body: JSON.stringify({ refreshed: true, subject: "subject-A", expiresAt: T + 3600_000 }) };
-    }
-    if (path.includes("model")) {
-      this.recordKind("models");
-      return { status: 200, body: JSON.stringify({ models: ["gemini-helium-high"] }) };
-    }
-    if (path.includes("quota") || path.includes("usage")) {
-      this.recordKind("quota");
+    if (method === "GET" && path === "/v1/models") {
+      this.record("models", `GET ${path}`);
       return {
         status: 200,
-        body: JSON.stringify({ plan: "Ultra 20x", windows: [{ name: "Gemini Models 5 hours", used: 75 }] }),
+        body: JSON.stringify({ object: "list", data: [{ id: "omnigravity/gemini-helium-high", object: "model" }] }),
       };
     }
-    if (path.includes("tool")) {
-      this.recordKind("tools");
+    if (method === "GET" && path === "/v1/magpie/quotas") {
+      this.record("quota", `GET ${path}`);
       return {
         status: 200,
-        body: JSON.stringify({
-          rounds: 2,
-          tool_calls: [{ id: "call-1", name: "weather", arguments: '{"city":"Beijing"}' }],
-          choices: [{ message: { role: "assistant", content: "done" }, finish_reason: "tool_calls" }],
-        }),
+        body: JSON.stringify([
+          { provider: "omnigravity", plan: "Ultra 20x", windows: [{ name: "Gemini Models 5 hours", used: 75 }] },
+        ]),
       };
     }
-    if (path.includes("chat") || path.includes("completion") || path.includes("infer") || path.includes("sse")) {
-      const stream = query.get("stream") === "1" || query.get("stream") === "true" || path.includes("sse");
-      if (stream) {
-        this.recordKind("sse");
+    if (method === "GET" && path === "/api/providers") {
+      this.record("providers", `GET ${path}`);
+      return { status: 200, body: JSON.stringify({ data: [{ id: "omnigravity", models: ["gemini-helium-high"] }] }) };
+    }
+    if (method === "POST" && path === "/v1/chat/completions") {
+      if (this.inferenceFails) {
+        this.record("inference", `POST ${path} failed`);
+        return { status: 502, body: JSON.stringify({ error: { code: "upstream_unavailable", message: "inference failed" } }) };
+      }
+      let request: Record<string, unknown> = {};
+      try {
+        request = JSON.parse(bodyText) as Record<string, unknown>;
+      } catch {
+        this.reject(`probe:${method} ${path} invalid-json`);
+        return { status: 400, body: JSON.stringify({ error: { code: "invalid_request" } }) };
+      }
+      if (request.stream === true) {
+        this.record("sse", `POST ${path} stream`);
         return {
           status: 200,
           body:
-            'data: {"choices":[{"delta":{"content":"你"},"finish_reason":null}]}\n\n' +
-            'data: {"choices":[{"delta":{"content":"好"},"finish_reason":"stop"}]}\n\n' +
+            'data: {"id":"s1","object":"chat.completion.chunk","choices":[{"index":0,"delta":{"content":"好"},"finish_reason":null}]}\n\n' +
+            'data: {"id":"s1","object":"chat.completion.chunk","choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}\n\n' +
             "data: [DONE]\n\n",
         };
       }
-      this.recordKind("json");
-      return this.inferenceFails
-        ? { status: 502, body: JSON.stringify({ error: "inference failed" }) }
-        : {
+      if (Array.isArray(request.tools) && request.tools.length > 0) {
+        const messages = Array.isArray(request.messages) ? (request.messages as Array<{ role?: string }>) : [];
+        const hasToolResult = messages.some((message) => message.role === "tool");
+        this.record("tools", `POST ${path} tools round ${hasToolResult ? 2 : 1}`);
+        if (!hasToolResult) {
+          return {
             status: 200,
-            body: JSON.stringify({ choices: [{ message: { role: "assistant", content: "ok" }, finish_reason: "stop" }] }),
+            body: JSON.stringify({
+              id: "tools-1",
+              object: "chat.completion",
+              choices: [
+                {
+                  index: 0,
+                  message: {
+                    role: "assistant",
+                    content: null,
+                    tool_calls: [{ id: "call-1", type: "function", function: { name: "weather", arguments: '{"city":"Beijing"}' } }],
+                  },
+                  finish_reason: "tool_calls",
+                },
+              ],
+            }),
           };
+        }
+        return {
+          status: 200,
+          body: JSON.stringify({
+            id: "tools-2",
+            object: "chat.completion",
+            choices: [{ index: 0, message: { role: "assistant", content: "done" }, finish_reason: "stop" }],
+          }),
+        };
+      }
+      this.record("json", `POST ${path}`);
+      this.record("inference", `POST ${path}`);
+      return {
+        status: 200,
+        body: JSON.stringify({
+          id: "chat-1",
+          object: "chat.completion",
+          choices: [{ index: 0, message: { role: "assistant", content: "ok" }, finish_reason: "stop" }],
+        }),
+      };
     }
-    return { status: 404, body: JSON.stringify({ ok: false, error: "unknown fake endpoint" }) };
+    this.reject(`probe:${method} ${url}`);
+    return { status: 404, body: JSON.stringify({ error: "unknown route" }) };
   }
 
   async backupVolume(name: string, id: string): Promise<void> {
     const source = this.volumes.get(name) ?? new Map<string, string>();
     this.backups.set(id, new Map(source));
+    this.backupOwners.set(id, this.volumeOwners.get(name) ?? 65532);
     this.backupsMade.push([name, id]);
   }
 
@@ -331,7 +466,10 @@ class FakeDockerAdapter implements DockerAdapter {
     const backup = this.backups.get(backupId);
     if (!backup) throw new Error(`backup not found: ${backupId}`);
     this.volumes.set(name, new Map(backup));
-    this.recordKind("restore");
+    // A restore done as root yields root-owned files; rollback must ensure
+    // UID 65532 can write before starting the container.
+    this.volumeOwners.set(name, 0);
+    this.record("restore", `restore ${backupId} -> ${name}`);
   }
 }
 
@@ -417,7 +555,7 @@ test("D02 keeps tests first, maps all 86 spec cases, isolates external network a
   expect(task).toContain("未验收");
 });
 
-test("D03 runs the isolated fixed-image Docker smoke with read-only plugin mount, config volume, UID 65532 and no external traffic", async () => {
+test("D03 runs the isolated fixed-image Docker smoke with real Magpie v0.1.7582 commands and routes", async () => {
   const image = "ghcr.io/yetone/magpie:0.1.7582";
   const plan = createDockerSmokePlan({
     image,
@@ -430,8 +568,22 @@ test("D03 runs the isolated fixed-image Docker smoke with read-only plugin mount
   expect(plan.configVolume.target).toBe("/config");
   expect(plan.configVolume.name).toBe("omnigravity-smoke-config");
   expect(plan.runAsUid).toBe(65532);
-  expect(plan.healthCheckUrl === undefined || plan.healthCheckUrl.includes(":3425")).toBe(true);
-  expect(JSON.stringify(plan)).not.toContain("8080");
+  expect(plan.healthCheckUrl === undefined || plan.healthCheckUrl === "http://127.0.0.1:3425/").toBe(true);
+  const planText = JSON.stringify(plan);
+  for (const fictional of [
+    "8080",
+    "/magpie/healthcheck",
+    "/magpie/refresh",
+    "/magpie/chat",
+    "--path",
+    "plugin models",
+    "plugin quota",
+    "plugin json",
+    "plugin sse",
+    "plugin tools",
+  ]) {
+    expect(planText).not.toContain(fictional);
+  }
   const stepIds = plan.steps.map((step) => step.id).join(" ");
   for (const needed of ["load", "health", "login", "models", "quota", "json", "sse", "tools"]) {
     expect(stepIds.toLowerCase()).toContain(needed);
@@ -457,13 +609,13 @@ test("D03 runs the isolated fixed-image Docker smoke with read-only plugin mount
   expect(report.steps.json).toBe(true);
   expect(report.steps.sse).toBe(true);
   expect(report.steps.toolsTwoRounds).toBe(true);
-  expect(adapter.runInputs.length).toBeGreaterThan(0);
+  expect(adapter.rejectedOperations).toEqual([]);
   for (const input of adapter.runInputs) {
     expect(input.privileged).not.toBe(true);
     expect(input.mounts.some((mount) => mount.readOnly === true)).toBe(true);
     expect(input.mounts.some((mount) => mount.target === "/config")).toBe(true);
   }
-  for (const kind of ["uid", "bun", "health", "login", "models", "quota", "json", "sse", "tools"]) {
+  for (const kind of ["uid", "bun", "health", "plugin-add", "login", "models", "quota", "json", "sse", "tools"]) {
     expect(adapter.operationKinds).toContain(kind);
   }
   expect(adapter.forbiddenOperations).toEqual([]);
@@ -493,24 +645,26 @@ test("D03 runs the isolated fixed-image Docker smoke with read-only plugin mount
   expect(errorReport.ok).toBe(false);
   expect(errorReport.blocked).toBeDefined();
   expect(JSON.stringify(errorReport)).not.toContain(sentinel);
+
+  const blockedReport = await runDockerSmoke(plan, undefined as unknown as DockerAdapter);
+  expect(blockedReport.ok).toBe(false);
+  expect(blockedReport.blocked).toBeDefined();
 });
 
-test("D04 rebuilds the container on the protected volume and recovers settings, identity, refresh and inference without local dependencies", async () => {
+test("D04 rebuilds the container on the protected volume and verifies persisted settings, identity, refresh and inference", async () => {
   const expectedSettings = { routing: { mode: "queue" } };
   const volumeName = "omnigravity-smoke-config";
   const adapter = new FakeDockerAdapter();
   const seededFiles = {
     "magpie/settings.json": JSON.stringify(expectedSettings),
     "magpie/plugin-auth.json": JSON.stringify({
-      omnigravity: {
-        A: {
-          type: "oauth",
-          subject: "subject-A",
-          credentialRef: "cred-A-v1",
-          authVersion: "v1",
-          project: "project-A",
-          plan: "Ultra 20x",
-        },
+      "omnigravity#A": {
+        type: "oauth",
+        subject: "subject-A",
+        credentialRef: "cred-A-v1",
+        authVersion: "v1",
+        project: "project-A",
+        plan: "Ultra 20x",
       },
     }),
   };
@@ -532,23 +686,35 @@ test("D04 rebuilds the container on the protected volume and recovers settings, 
   expect(report.inferenceWorked).toBe(true);
   const external = report.externalDependencies.join(" ");
   expect(external).not.toMatch(/dpapi|windows|omniproxy|local-forward|本机/i);
+  expect(adapter.rejectedOperations).toEqual([]);
   expect(adapter.runInputs.length).toBeGreaterThanOrEqual(2);
   expect(adapter.removed.length).toBeGreaterThanOrEqual(1);
-  expect(adapter.runInputs.some((input) => input.mounts.some((mount) => mount.target === "/config"))).toBe(true);
   for (const input of adapter.runInputs) {
     expect(input.privileged).not.toBe(true);
+    expect(input.mounts.some((mount) => mount.target === "/config")).toBe(true);
     expect(input.mounts.some((mount) => /plugin/i.test(mount.target) && mount.readOnly === true)).toBe(true);
   }
-  for (const kind of ["volume", "settings", "identity", "refresh", "inference"]) {
-    expect(adapter.operationKinds).toContain(kind);
-  }
-  expect(JSON.stringify(adapter.volumes.get(volumeName))).toBe(JSON.stringify(new Map(Object.entries(seededFiles))));
+  expect(adapter.volumeSnapshot(volumeName)).toEqual(seededFiles);
   const checks = report.checks.map((check) => check.name).join(" ");
   expect(checks).toMatch(/volume/i);
   expect(checks).toMatch(/settings/i);
   expect(checks).toMatch(/identity/i);
   expect(checks).toMatch(/refresh/i);
   expect(checks).toMatch(/inference/i);
+  for (const kind of ["volume", "settings", "identity", "refresh", "inference"]) {
+    expect(adapter.operationKinds).toContain(kind);
+  }
+  const secondContainer = adapter.containerStates.at(-1)!;
+  const refreshEvent = adapter.operationEvents.find(
+    (event) => event.kind === "refresh" && event.containerId === secondContainer.id,
+  );
+  const inferenceEvent = adapter.operationEvents.find(
+    (event) => event.kind === "inference" && event.containerId === secondContainer.id,
+  );
+  expect(refreshEvent).toBeDefined();
+  expect(inferenceEvent).toBeDefined();
+  expect(inferenceEvent!.seq).toBeGreaterThan(refreshEvent!.seq);
+  expect(adapter.operationEvents.some((event) => event.kind === "inference" && event.containerId !== secondContainer.id)).toBe(false);
 
   const settingsMismatch = new FakeDockerAdapter();
   settingsMismatch.seedVolume(volumeName, {
@@ -562,16 +728,17 @@ test("D04 rebuilds the container on the protected volume and recovers settings, 
   expect(settingsReport.ok).toBe(false);
   expect(settingsReport.settingsRestored).toBe(false);
 
-  const identityMismatch = new FakeDockerAdapter();
-  identityMismatch.seedVolume(volumeName, {
+  const identityDecoy = new FakeDockerAdapter();
+  identityDecoy.seedVolume(volumeName, {
     ...seededFiles,
     "magpie/plugin-auth.json": JSON.stringify({
-      omnigravity: { A: { type: "oauth", subject: "subject-B", credentialRef: "cred-B-v1", authVersion: "v1" } },
+      "omnigravity#A": { type: "oauth", subject: "subject-B", credentialRef: "cred-B-v1", authVersion: "v1" },
+      "other#A": { type: "oauth", subject: "subject-A", credentialRef: "cred-A-v1", authVersion: "v1" },
     }),
   });
   const identityReport = await runContainerRebuildCheck(
     { image: "ghcr.io/yetone/magpie:0.1.7582", volumeName, pluginDir: "./plugin", expectedSettings, expectedIdentity: "subject-A" },
-    identityMismatch,
+    identityDecoy,
   );
   expect(identityReport.ok).toBe(false);
   expect(identityReport.identityRestored).toBe(false);
@@ -585,9 +752,19 @@ test("D04 rebuilds the container on the protected volume and recovers settings, 
   );
   expect(refreshReport.ok).toBe(false);
   expect(refreshReport.refreshWorked).toBe(false);
+
+  const inferenceFailure = new FakeDockerAdapter();
+  inferenceFailure.seedVolume(volumeName, seededFiles);
+  inferenceFailure.inferenceFails = true;
+  const inferenceReport = await runContainerRebuildCheck(
+    { image: "ghcr.io/yetone/magpie:0.1.7582", volumeName, pluginDir: "./plugin", expectedSettings, expectedIdentity: "subject-A" },
+    inferenceFailure,
+  );
+  expect(inferenceReport.ok).toBe(false);
+  expect(inferenceReport.inferenceWorked).toBe(false);
 });
 
-test("D05 diagnoses unwritable volume, missing runtime, unprotected management port and image mismatch with Chinese detection, repair and disable guidance", () => {
+test("D05 diagnoses deployment failures and the Chinese Docker guide matches real Magpie v0.1.7582 commands and paths", () => {
   const cases: Array<[string, Parameters<typeof diagnoseDeployment>[0], string]> = [
     ["volume", { volumeWritable: false }, "volume"],
     ["runtime", { bunAvailable: false }, "runtime"],
@@ -623,29 +800,72 @@ test("D05 diagnoses unwritable volume, missing runtime, unprotected management p
   expect(hasUtf8Bom(docPath)).toBe(false);
   const doc = readRepoText("docs", "deploy", "docker.md");
   expect(doc).toMatch(/[一-鿿]/);
-  for (const word of ["安装", "持久化", "更新", "回滚", "65532", "127.0.0.1", "备份", "停用", "3425", "/magpie", "/config/magpie", "runtimes/bun", "plugin-auth.json", "plugins"]) {
+  for (const word of [
+    "安装",
+    "持久化",
+    "更新",
+    "回滚",
+    "65532",
+    "127.0.0.1",
+    "3425",
+    "/magpie",
+    "/config/magpie",
+    "/config/magpie/runtimes/bun",
+    "magpie-bun",
+    "plugin-auth.json",
+    "plugins.json",
+    "备份",
+    "停用",
+    "/v1/chat/completions",
+  ]) {
     expect(doc).toContain(word);
   }
-  expect(doc).not.toContain("8080");
-  expect(doc).not.toContain("模型目录缓存与额度缓存");
-  expect(doc).not.toContain("rm -rf /data");
-  expect(doc).not.toMatch(/ghcr\.io\/yetone\/magpie:[^\n`]*\s+sh\s+-c/);
-  expect(doc).not.toMatch(/ghcr\.io\/yetone\/magpie:[^\n`]*\s+tar\s+/);
-  expect(doc).toMatch(/新[^\n]{0,12}卷|隔离[^\n]{0,12}卷|独立[^\n]{0,12}卷/);
-  expect(doc).toMatch(/plugin add|plugins\.json/i);
-  expect(doc).not.toContain("在插件设置中确认路由模式");
+  expect(doc).toMatch(/magpie\s+plugin\s+add\s+\/plugins\/omnigravity/);
+  expect(doc).toMatch(/plugin\s+add[^\n]*\/plugins\/omnigravity/);
+  expect(doc).toMatch(/magpie\s+plugin\s+login\s+omnigravity/);
+  expect(doc).toMatch(/\/magpie\s+healthcheck|magpie\s+healthcheck/);
+  expect(doc).toMatch(/\/v1\/models|magpie\s+models/);
+  expect(doc).toMatch(/\/v1\/magpie\/quotas|magpie\s+quota/);
+  for (const fictional of [
+    "8080",
+    "/magpie/healthcheck",
+    "/magpie/refresh",
+    "/magpie/chat",
+    "--path",
+    "plugin models",
+    "plugin quota",
+    "plugin json",
+    "plugin sse",
+    "plugin tools",
+    "rm -rf /data",
+    "模型目录缓存与额度缓存",
+    "在插件设置中确认路由模式",
+    "/config/runtimes/bun/bun",
+  ]) {
+    expect(doc).not.toContain(fictional);
+  }
+  expect(doc).toMatch(/每次[^\n]{0,20}卷|全新[^\n]{0,12}卷|新[^\n]{0,12}隔离卷/);
+  expect(doc).not.toMatch(/-v\s+omnigravity-rollback-0\.1\.7581:\/config/);
 });
 
-test("D06 restores the previous pinned version and compatible protected volume backup after failed health check", async () => {
+test("D06 restores a different backup to a fresh writable isolated volume and re-verifies the rollback instance", async () => {
   const originalVolume = "omnigravity-config";
   const originalFiles = {
-    "magpie/settings.json": JSON.stringify({ routing: { mode: "queue" } }),
-    "magpie/plugin-auth.json": JSON.stringify({ omnigravity: { A: { type: "oauth", subject: "subject-A", credentialRef: "cred-A-v1" } } }),
+    "magpie/settings.json": JSON.stringify({ routing: { mode: "balanced" }, generation: "current" }),
+    "magpie/plugin-auth.json": JSON.stringify({
+      "omnigravity#A": { type: "oauth", subject: "subject-A", credentialRef: "cred-A-v1", authVersion: "v2" },
+    }),
   };
   const backupId = "backup-20261225-1";
+  const backupFiles = {
+    "magpie/settings.json": JSON.stringify({ routing: { mode: "queue" }, generation: "backup" }),
+    "magpie/plugin-auth.json": JSON.stringify({
+      "omnigravity#A": { type: "oauth", subject: "subject-A", credentialRef: "cred-A-v1", authVersion: "v1" },
+    }),
+  };
   const adapter = new FakeDockerAdapter();
   adapter.seedVolume(originalVolume, originalFiles);
-  adapter.seedBackup(backupId, originalFiles);
+  adapter.seedBackup(backupId, backupFiles);
   let runsAtHealth = -1;
   const rollbackInput = {
     currentVersion: "0.1.7582",
@@ -663,44 +883,64 @@ test("D06 restores the previous pinned version and compatible protected volume b
   expect(report.restoredVersion).toBe("0.1.7581");
   expect(report.restoredBackup).toBe(true);
   expect(report.healthCheckPassed).toBe(true);
+  expect(adapter.rejectedOperations).toEqual([]);
   expect(adapter.restoreCalls.length).toBe(1);
   expect(adapter.restoreCalls[0].backupId).toBe(backupId);
-  expect(adapter.restoreCalls[0].target).not.toBe(originalVolume);
-  expect(adapter.restoreCalls[0].target.length).toBeGreaterThan(0);
-  expect(JSON.stringify(adapter.volumes.get(originalVolume))).toBe(JSON.stringify(new Map(Object.entries(originalFiles))));
-  expect(JSON.stringify(adapter.volumes.get(adapter.restoreCalls[0].target))).toBe(
-    JSON.stringify(new Map(Object.entries(originalFiles))),
-  );
+  const targetVolume = adapter.restoreCalls[0].target;
+  expect(targetVolume).not.toBe(originalVolume);
+  expect(adapter.volumeSnapshot(originalVolume)).toEqual(originalFiles);
+  expect(adapter.volumeSnapshot(targetVolume)).toEqual(backupFiles);
+  expect(adapter.volumeSnapshot(backupId)).toEqual({});
+  expect(adapter.volumeWritable(targetVolume)).toBe(true);
+  expect(adapter.chownCalls.some((call) => call.volume === targetVolume && call.uid === 65532)).toBe(true);
   const rollbackRun = adapter.runInputs.at(-1)!;
   expect(rollbackRun.image).toContain("0.1.7581");
   expect(rollbackRun.privileged).not.toBe(true);
-  expect(rollbackRun.mounts.some((mount) => mount.target === "/config" && mount.source === adapter.restoreCalls[0].target)).toBe(true);
+  expect(rollbackRun.mounts.some((mount) => mount.target === "/config" && mount.source === targetVolume)).toBe(true);
   expect(rollbackRun.mounts.some((mount) => /plugin/i.test(mount.target) && mount.readOnly === true)).toBe(true);
   const rollbackState = adapter.containerStates.find((state) => state.image.includes("0.1.7581"))!;
   expect(rollbackState).toBeDefined();
   expect(rollbackState.stopped).toBe(false);
   expect(rollbackState.removed).toBe(false);
   expect(runsAtHealth).toBeGreaterThanOrEqual(1);
+  for (const kind of ["load", "health", "models", "inference"]) {
+    expect(
+      adapter.operationEvents.some((event) => event.kind === kind && event.containerId === rollbackState.id),
+    ).toBe(true);
+  }
   expect(JSON.stringify(report)).not.toMatch(/access-[A-Z]|refresh-[A-Z]|secret-sentinel/i);
+
+  const repeated = await rollbackDeployment(rollbackInput, adapter);
+  expect(repeated.ok).toBe(true);
+  expect(adapter.restoreCalls.length).toBe(2);
+  const secondTarget = adapter.restoreCalls[1].target;
+  expect(secondTarget).not.toBe(originalVolume);
+  expect(secondTarget).not.toBe(targetVolume);
+  expect(adapter.volumeSnapshot(secondTarget)).toEqual(backupFiles);
+  expect(adapter.volumeSnapshot(originalVolume)).toEqual(originalFiles);
+  expect(adapter.volumeWritable(secondTarget)).toBe(true);
 
   const missingAdapter = new FakeDockerAdapter();
   missingAdapter.seedVolume(originalVolume, originalFiles);
-  const missingReport = await rollbackDeployment(
-    { ...rollbackInput, volumeBackupId: "missing-backup" },
-    missingAdapter,
-  );
+  const missingReport = await rollbackDeployment({ ...rollbackInput, volumeBackupId: "missing-backup" }, missingAdapter);
   expect(missingReport.ok).toBe(false);
   expect(missingReport.error).toBeDefined();
   expect(missingAdapter.runInputs.length).toBe(0);
-  expect(JSON.stringify(missingAdapter.volumes.get(originalVolume))).toBe(JSON.stringify(new Map(Object.entries(originalFiles))));
+  expect(missingAdapter.volumeSnapshot(originalVolume)).toEqual(originalFiles);
+
+  const inferenceFailAdapter = new FakeDockerAdapter();
+  inferenceFailAdapter.seedVolume(originalVolume, originalFiles);
+  inferenceFailAdapter.seedBackup(backupId, backupFiles);
+  inferenceFailAdapter.inferenceFails = true;
+  const inferenceFailReport = await rollbackDeployment(rollbackInput, inferenceFailAdapter);
+  expect(inferenceFailReport.ok).toBe(false);
+  const failedInferenceState = inferenceFailAdapter.containerStates.find((state) => state.image.includes("0.1.7581"));
+  if (failedInferenceState) expect(failedInferenceState.stopped || failedInferenceState.removed).toBe(true);
 
   const failedAdapter = new FakeDockerAdapter();
   failedAdapter.seedVolume(originalVolume, originalFiles);
-  failedAdapter.seedBackup(backupId, originalFiles);
-  const failedReport = await rollbackDeployment(
-    { ...rollbackInput, healthCheck: async () => false },
-    failedAdapter,
-  );
+  failedAdapter.seedBackup(backupId, backupFiles);
+  const failedReport = await rollbackDeployment({ ...rollbackInput, healthCheck: async () => false }, failedAdapter);
   expect(failedReport.ok).toBe(false);
   expect(failedReport.healthCheckPassed).toBe(false);
   const failedState = failedAdapter.containerStates.find((state) => state.image.includes("0.1.7581"));
@@ -710,7 +950,7 @@ test("D06 restores the previous pinned version and compatible protected volume b
   expect(doc).toContain("回滚");
   expect(doc).toContain("备份");
   expect(doc).not.toContain("rm -rf /data");
-  expect(doc).toMatch(/新[^\n]{0,12}卷|隔离[^\n]{0,12}卷|独立[^\n]{0,12}卷/);
+  expect(doc).toMatch(/每次[^\n]{0,20}卷|全新[^\n]{0,12}卷|新[^\n]{0,12}隔离卷/);
 });
 
 test("D07 records Docker engine, image, Bun and isolated-network blockers separately from unit, simulated host and real smoke reports", async () => {

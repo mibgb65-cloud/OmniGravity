@@ -16,7 +16,6 @@ import { createFakeHost } from "./helpers/fake_host";
 import {
   accountCatalog,
   availableModelsRaw,
-  baseHostCapabilities,
   jsonResponse,
   quotaSnapshot,
   quotaSummaryRaw,
@@ -535,22 +534,17 @@ test("Q11 does not perform background quota reads without permission and queries
   expect(user.accountId).toBe("A");
   expect(userStore.get("B", "v1")).toBeUndefined();
 
-  const host = await createFakeHost({
-    hostCapabilities: baseHostCapabilities({ quotaQuery: "user_only" }),
-    settings: { allowQuotaAutoRead: false },
-  });
+  const host = await createFakeHost({ pluginOptions: { allowQuotaAutoRead: false } });
   const auto = await host.usage("A", { asked: false });
   expect(host.upstream.quotaCalls.length).toBe(0);
   expect(auto.error !== undefined || auto.notRead === true || (auto.windows?.length ?? 0) === 0).toBe(true);
+  // host.js:4715-4723: usageCmdOnly is magpie's automatic read, not the user
+  // asking; it must not bypass allowQuotaAutoRead:false.
+  const autoCmd = await host.usage("A", { asked: false, usageCmdOnly: true });
+  expect(host.upstream.quotaCalls.length).toBe(0);
+  expect(autoCmd.error !== undefined || autoCmd.notRead === true || (autoCmd.windows?.length ?? 0) === 0).toBe(true);
   const asked = await host.usage("A", { asked: true });
   expect(host.upstream.quotaCalls.length).toBe(1);
   expect(host.upstream.quotaCalls[0].accountId).toBe("A");
   expect(asked.windows?.length ?? 0).toBeGreaterThan(0);
-
-  const forbiddenHost = await createFakeHost({
-    hostCapabilities: baseHostCapabilities({ quotaQuery: "forbidden" }),
-  });
-  const forbidden = await forbiddenHost.usage("A", { asked: true });
-  expect(forbiddenHost.upstream.quotaCalls.length).toBe(0);
-  expect(forbidden.error !== undefined || forbidden.notRead === true || (forbidden.windows?.length ?? 0) === 0).toBe(true);
 });

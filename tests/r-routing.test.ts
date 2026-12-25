@@ -32,7 +32,7 @@ import {
 } from "./helpers/fixtures";
 import { deferred, waitUntil } from "./helpers/async";
 import { T } from "./helpers/clock";
-import { makeRequest, wireHostScheduler } from "./helpers/scheduler_host";
+import { makeRequest, wireSimulatedScheduler } from "./helpers/scheduler_host";
 
 const MINUTE = 60_000;
 const HOUR = 60 * MINUTE;
@@ -527,7 +527,7 @@ test("R07 returns 429 account_pool_cooling with the minimum Retry-After and does
     const aliasCooldowns = new CooldownStore([
       { accountId: "A", authVersion: "v1", model: "gemini-helium-high", until: T + MINUTE, code: "rate_limited" },
     ]);
-    const wired = await wireHostScheduler(aliasHost, { accountIds: ["A", "B"], cooldowns: aliasCooldowns });
+    const wired = await wireSimulatedScheduler(aliasHost, { accountIds: ["A", "B"], cooldowns: aliasCooldowns });
     const aliasResult = await wired.scheduler.run({
       request: makeRequest("gemini-4-helium-high"),
       accounts: wired.accounts,
@@ -548,7 +548,7 @@ test("R07 returns 429 account_pool_cooling with the minimum Retry-After and does
     const aliasCooldowns = new CooldownStore([
       { accountId: "A", authVersion: "v1", model: "gemini-4-helium-high", until: T + MINUTE, code: "rate_limited" },
     ]);
-    const wired = await wireHostScheduler(aliasHost, { accountIds: ["A", "B"], cooldowns: aliasCooldowns });
+    const wired = await wireSimulatedScheduler(aliasHost, { accountIds: ["A", "B"], cooldowns: aliasCooldowns });
     const aliasResult = await wired.scheduler.run({
       request: makeRequest("gemini-helium-high"),
       accounts: wired.accounts,
@@ -560,7 +560,7 @@ test("R07 returns 429 account_pool_cooling with the minimum Retry-After and does
   }
 });
 
-test("R08 tries A then B once on explicit subscription rate limit, cools A for 120s and triggers one merged quota refresh", async () => {
+test("R08 (simulated scheduler contract) tries A then B once on explicit subscription rate limit, cools A for 120s and triggers one merged quota refresh", async () => {
   const attempts: string[] = [];
   let refreshCalls = 0;
   const refreshed: string[] = [];
@@ -636,7 +636,7 @@ test("R08 tries A then B once on explicit subscription rate limit, cools A for 1
       jsonResponse({ response: { candidates: [{ content: { parts: [{ text: "from B" }] }, finishReason: "STOP" }] } }),
     );
     let quotaRefreshes = 0;
-    const wired = await wireHostScheduler(host, {
+    const wired = await wireSimulatedScheduler(host, {
       accountIds: ["A", "B"],
       refreshQuota: async (account) => {
         quotaRefreshes += 1;
@@ -765,7 +765,7 @@ test("R10 returns the last real sanitized 429 instead of pool cooling when every
   expect(host.upstream.generateCalls.length).toBe(1);
 });
 
-test("R11 caps sequential rate-limit failover at three generations, honors disabled switching and avoids host/plugin multiplication", async () => {
+test("R11 (simulated scheduler contract) caps sequential rate-limit failover at three generations, honors disabled switching and avoids host/plugin multiplication", async () => {
   const attempts: string[] = [];
   const scheduler = makeScheduler({
     accounts: ["A", "B", "C", "D"],
@@ -821,7 +821,7 @@ test("R11 caps sequential rate-limit failover at three generations, honors disab
         ),
       );
     }
-    const wired = await wireHostScheduler(integrationHost, { accountIds: ["A", "B", "C", "D"] });
+    const wired = await wireSimulatedScheduler(integrationHost, { accountIds: ["A", "B", "C", "D"] });
     const result = await wired.scheduler.run({
       request: makeRequest("gemini-helium-high"),
       accounts: wired.accounts,
@@ -887,6 +887,7 @@ test("R12 classifies 400/401/403/404/policy/unknown 429/shared limit/5xx/transpo
     { name: "policy", status: 400, body: { error: { message: "Request blocked by safety policy private-sentinel" } }, expectedStatus: 400, expectedCode: "policy_rejected" },
     { name: "unknown-429", status: 429, body: { error: { message: "too many requests private-sentinel" } }, expectedStatus: 429, expectedCode: "upstream_rate_limited" },
     { name: "shared-project", status: 429, body: { error: { message: "Quota exceeded for quota metric 'Generate Content API requests per minute' private-sentinel" } }, expectedStatus: 429, expectedCode: "project_rate_limited" },
+    { name: "shared-project-reset", status: 429, body: { error: { message: "shared project quota will reset after 2m private-sentinel" } }, expectedStatus: 429, expectedCode: "project_rate_limited" },
     { name: "503", status: 503, body: { error: { message: "unavailable private-sentinel" } }, expectedStatus: 503, expectedCode: "upstream_unavailable" },
     { name: "transport", status: 0, fault: true, expectedStatus: 502, expectedCode: "upstream_result_unknown" },
   ];
@@ -910,6 +911,30 @@ test("R12 classifies 400/401/403/404/policy/unknown 429/shared limit/5xx/transpo
     expect(host.upstream.generateCalls.length).toBeLessThanOrEqual(1);
     expect(item.name.length).toBeGreaterThan(0);
   }
+
+  // End-to-end single-scheduler check: a shared-project 429 phrased with
+  // "quota will reset after" must not be treated as account-scoped and must
+  // not fail over to B.
+  const sharedHost = await createFakeHost();
+  sharedHost.upstream.setModelsResponse("A", availableModelsRaw(["gemini-helium-high"]));
+  sharedHost.upstream.setModelsResponse("B", availableModelsRaw(["gemini-helium-high"]));
+  sharedHost.upstream.setGenerateHandler("A", () =>
+    errorJson(429, { error: { message: "shared project quota will reset after 2m" } }, { "retry-after": "120" }),
+  );
+  sharedHost.upstream.setGenerateHandler("B", () =>
+    jsonResponse({ response: { candidates: [{ content: { parts: [{ text: "should not run" }] }, finishReason: "STOP" }] } }),
+  );
+  const sharedWired = await wireSimulatedScheduler(sharedHost, { accountIds: ["A", "B"] });
+  expect(sharedWired.simulated).toBe(true);
+  const sharedResult = await sharedWired.scheduler.run({
+    request: makeRequest("gemini-helium-high"),
+    accounts: sharedWired.accounts,
+    config: { mode: "queue" },
+  });
+  expect(sharedResult.ok).toBe(false);
+  expect(sharedResult.attempts.map((attempt) => attempt.accountId)).toEqual(["A"]);
+  expect(errorOf(sharedResult).code).toBe("project_rate_limited");
+  expect(sharedHost.upstream.generateCalls.map((call) => call.accountId)).toEqual(["A"]);
 });
 
 test("R13 never replays an accepted 200 response or retries after cancellation", async () => {
@@ -959,6 +984,7 @@ test("R13 never replays an accepted 200 response or retries after cancellation",
       },
     });
     const pending = scheduler.run({ request: REQUEST, accounts: [candidate("A"), candidate("B")], config: { mode: "queue" }, signal: controller.signal });
+    pending.catch(() => undefined);
     await new Promise((resolve) => setTimeout(resolve, 10));
     controller.abort();
     const result = await pending;
@@ -1011,6 +1037,7 @@ test("R14 old success does not clear a newer cooldown, expiry restores eligibili
     },
   });
   const oldRequest = scheduler.run({ request: REQUEST, accounts: [candidate("A")], config: { mode: "queue" } });
+  oldRequest.catch(() => undefined);
   await waitUntil(() => attempts.length === 1, 1500, "first request attempt");
   const newRequest = await scheduler.run({ request: REQUEST, accounts: [candidate("A")], config: { mode: "queue" } });
   expect(newRequest.ok).toBe(false);

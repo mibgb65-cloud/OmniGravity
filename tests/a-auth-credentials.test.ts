@@ -6,10 +6,15 @@ import { join } from "node:path";
 import { createFakeHost, FakeMagpieHost, TEST_OAUTH_APP } from "./helpers/fake_host";
 import type { SignInSession } from "./helpers/fake_host";
 import { FakeUpstream } from "./helpers/fake_upstream";
-import { accountSeed, generateResponseJson, quotaSummaryRaw } from "./helpers/fixtures";
+import { accountSeed, availableModelsRaw, generateResponseJson, quotaSummaryRaw } from "./helpers/fixtures";
+import { FakeSecretStore } from "./helpers/fake_secret_store";
 import { T } from "./helpers/clock";
 import { waitUntil, withTimeout } from "./helpers/async";
 import { httpGet } from "./helpers/http";
+import { createCredentialVault } from "../src/auth/credentials";
+import { PROVIDER_ID } from "../src/config";
+import { isPluginError } from "../src/errors";
+import { createRealShapeHost } from "./helpers/real_host";
 import {
   describeCloudMigrationReadiness,
   evaluateAuthorizationReadiness,
@@ -160,6 +165,33 @@ test("A01 blocks missing app approval, authorization, scopes or ordinary-oauth-o
   expect(strictHost.upstream.modelsCalls.length).toBe(0);
   expect(strictHost.upstream.quotaCalls.length).toBe(0);
   expect(strictHost.upstream.generateCalls.length).toBe(0);
+
+  const originalFetch = globalThis.fetch;
+  let realFetchCalls = 0;
+  globalThis.fetch = (async () => {
+    realFetchCalls += 1;
+    throw new Error("network denied");
+  }) as unknown as typeof fetch;
+  try {
+    const real = await createRealShapeHost();
+    expect(isPluginError(real.configError)).toBe(true);
+    let authorizeError: unknown;
+    try {
+      const method = real.plugin.auth?.methods.find((candidate) => candidate.type === "oauth");
+      const authorize = method?.authorize;
+      if (typeof authorize === "function") await authorize({}, { signal: new AbortController().signal });
+    } catch (error) {
+      authorizeError = error;
+    }
+    expect(isPluginError(authorizeError)).toBe(true);
+    if (isPluginError(authorizeError)) {
+      expect(authorizeError.code).toMatch(/authorization_blocked|host_incompatible|credential_store|unsupported/i);
+    }
+    expect(real.authFile.size).toBe(0);
+    expect(realFetchCalls).toBe(0);
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
 });
 
 test("A02 starts loopback-only auto sign-in with random state, PKCE S256 and minimal scopes", async () => {
@@ -333,7 +365,7 @@ test("A04 rejects non-loopback, wrong-port, wrong-path, missing/duplicate params
   }
 
   {
-    const host = await createFakeHost({ settings: { oauthTimeoutMs: 50 } });
+    const host = await createFakeHost({ pluginOptions: { oauthTimeoutMs: 50 } });
     const code = host.upstream.issueCode("A", "code-bare");
     const started = await host.signIn();
     expect(started.ok).toBe(true);
@@ -409,7 +441,7 @@ test("A06 distinguishes deny, cancel, timeout, replacement and bind failure, cle
     expect(authSnapshot(host)).toBe(before);
   }
   {
-    const host = await createFakeHost({ settings: { oauthTimeoutMs: 30 } });
+    const host = await createFakeHost({ pluginOptions: { oauthTimeoutMs: 30 } });
     const before = authSnapshot(host);
     const started = await host.signIn();
     expect(started.ok).toBe(true);
@@ -425,6 +457,64 @@ test("A06 distinguishes deny, cancel, timeout, replacement and bind failure, cle
     expect(authSnapshot(host)).toBe(before);
     const late = await host.rawCallbackGet(session, callbackUrl(session.redirectUri, { code: "late", state: session.state }));
     expect(late.status === 0 || late.status >= 400).toBe(true);
+  }
+  {
+    const upstream = new FakeUpstream([accountSeed("A")]);
+    let tokenStarted = false;
+    const transport = async (url: string | URL | Request, init?: RequestInit): Promise<Response> => {
+      if (String(url).includes("/token")) {
+        tokenStarted = true;
+        await new Promise<void>((resolve, reject) => {
+          const timer = setTimeout(resolve, 80);
+          const onAbort = () => {
+            clearTimeout(timer);
+            reject(new DOMException("Aborted", "AbortError"));
+          };
+          if (init?.signal?.aborted) onAbort();
+          else init?.signal?.addEventListener("abort", onAbort, { once: true });
+        });
+      }
+      return upstream.transport(url, init);
+    };
+    const host = await createFakeHost({ upstream, runtime: { transport } });
+    const before = authSnapshot(host);
+    const code = upstream.issueCode("A", "code-cancel-exchange");
+    const started = await host.signIn();
+    expect(started.ok).toBe(true);
+    const session = started.session!;
+    const callback = callbackUrl(session.redirectUri, { code, state: session.state });
+    const raw = host.rawCallbackGet(session, callback);
+    raw.catch(() => undefined);
+    await waitUntil(() => tokenStarted, 1500, "token exchange started");
+    await host.cancelSignIn(session);
+    await raw;
+    const finished = await host.finishSession(session);
+    expect(finished.ok).toBe(false);
+    expect(`${finished.error ?? ""} ${finished.code ?? ""}`).toMatch(/cancel|取消|abort/i);
+    expect(upstream.tokenCalls.length).toBe(0);
+    expect(authSnapshot(host)).toBe(before);
+    expect(host.secretStore.puts.length).toBe(0);
+  }
+  {
+    const host = await createFakeHost({ pluginOptions: { oauthTimeoutMs: 5000 } });
+    const before = authSnapshot(host);
+    const started = await host.signIn();
+    expect(started.ok).toBe(true);
+    const session = started.session!;
+    const controller = new AbortController();
+    const pending = session.callback(undefined, { signal: controller.signal });
+    pending.catch(() => undefined);
+    setTimeout(() => controller.abort(), 20);
+    const result = await withTimeout(pending, 700, "loopback callback wait").catch((error) => ({
+      type: "failed",
+      error: error instanceof Error ? error.message : String(error),
+      cancelled: true,
+    }));
+    expect(result.type).toBe("failed");
+    expect(`${(result as { error?: string }).error ?? ""}`).toMatch(/cancel|abort|取消/i);
+    expect(host.upstream.tokenCalls.length).toBe(0);
+    expect(authSnapshot(host)).toBe(before);
+    await host.cancelSignIn(session);
   }
   {
     const host = await createFakeHost();
@@ -499,6 +589,7 @@ test("A07 stores only protected OAuth secrets, uses absolute ms expiry and keeps
   expect(authText).not.toContain(stored?.accessToken ?? "__never__");
   expect(authText).not.toContain(stored?.refreshToken ?? "__never__");
   expect((host.upstream.tokenCalls[0].redirect) === "manual" || (host.upstream.tokenCalls[0].redirect) === "error").toBe(true);
+  for (const call of host.authSetCalls) expect(call.pathId).toBe(PROVIDER_ID);
 
   const oldLoader = await host.loader("A", { skipFresh: true });
   const firstAuth = host.authRecord("A");
@@ -636,6 +727,41 @@ test("A09 coalesces five concurrent refreshes, uses the new token everywhere, ro
     expect(authSnapshot(redirectHost)).toBe(beforeAuth);
     expect(JSON.stringify(redirectHost.secretStore.map.get("cred-A-v1"))).toBe(beforeSecret);
   }
+
+  {
+    const host = await createFakeHost({ accounts: [accountSeed("A", { expires: T + 60_000 }), accountSeed("B")] });
+    const beforeAuth = host.authRecord("A");
+    const beforeSecret = host.secretStore.map.get(beforeAuth.credentialRef);
+    const refreshed = await host.refresh("A");
+    expect(refreshed.ok).toBe(true);
+    // Vault must be persisted atomically before the refresh reports success;
+    // the next hook/process must not see the old refresh token.
+    const afterAuth = host.authRecord("A");
+    const immediate = host.secretStore.map.get(afterAuth.credentialRef);
+    expect(immediate?.accessToken).toBe(host.upstream.account("A").accessToken);
+    expect(immediate?.refreshToken).toBe(host.upstream.account("A").refreshToken);
+    expect(immediate?.refreshToken).not.toBe(beforeSecret?.refreshToken);
+    expect(immediate?.accessToken).not.toBe(beforeSecret?.accessToken);
+    host.clock.set((immediate?.expiresAt ?? T) - 60_000);
+    const second = await host.refresh("A");
+    expect(second.ok).toBe(true);
+    expect(host.upstream.refreshCalls.length).toBe(2);
+    expect(host.secretStore.map.get(host.authRecord("A").credentialRef)?.refreshToken).toBe(
+      host.upstream.account("A").refreshToken,
+    );
+  }
+
+  {
+    const host = await createFakeHost({ accounts: [accountSeed("A", { expires: T + 60_000 }), accountSeed("B")] });
+    const before = authSnapshot(host);
+    const beforeSecret = JSON.stringify(host.secretStore.map.get("cred-A-v1"));
+    host.upstream.account("A").scopes = ["https://www.googleapis.com/auth/userinfo.email"];
+    const downgraded = await host.refresh("A");
+    expect(downgraded.ok).toBe(false);
+    expect(`${downgraded.code ?? ""} ${downgraded.error ?? ""}`).toMatch(/scope|permission|权限/i);
+    expect(authSnapshot(host)).toBe(before);
+    expect(JSON.stringify(host.secretStore.map.get("cred-A-v1"))).toBe(beforeSecret);
+  }
 });
 
 test("A10 skips refresh with time left and discards late refresh results after removal or reauthorization", async () => {
@@ -652,6 +778,7 @@ test("A10 skips refresh with time left and discards late refresh results after r
     const oldLoader = await host.loader("A", { skipFresh: true });
     host.upstream.setRefreshDelay("A", 60);
     const pending = host.chat("A", { model: "gemini-helium-high", messages: [{ role: "user", content: "remove during refresh" }] });
+    pending.catch(() => undefined);
     await waitUntil(() => host.upstream.refreshCalls.length === 1, 1500, "refresh in flight");
     host.signOut("A");
     await pending.catch(() => undefined);
@@ -678,6 +805,7 @@ test("A10 skips refresh with time left and discards late refresh results after r
     const oldLoader = await host.loader("A", { skipFresh: true });
     host.upstream.setRefreshDelay("A", 60);
     const pending = host.chat("A", { model: "gemini-helium-high", messages: [{ role: "user", content: "reauth during refresh" }] });
+    pending.catch(() => undefined);
     await waitUntil(() => host.upstream.refreshCalls.length === 1, 1500, "refresh in flight");
     const code = host.upstream.issueCode("A", "code-reauth");
     const started = await host.signIn({ account: "A" });
@@ -779,6 +907,22 @@ test("A12 treats refresh timeout/5xx as temporary, keeps login and backoff, and 
   expect(expiredResult.failed).toBe(true);
   expect(host.upstream.generateCalls.length).toBe(0);
   expect(host.upstream.tokenCalls.length).toBe(0);
+
+  const mismatchHost = await createFakeHost();
+  mismatchHost.upstream.setModelsResponse("A", availableModelsRaw(["gemini-helium-high"]));
+  const auth = mismatchHost.authRecord("A");
+  mismatchHost.secretStore.seed(auth.credentialRef, {
+    accessToken: accountSeed("A").accessToken,
+    refreshToken: accountSeed("A").refreshToken,
+    expiresAt: T - 1000,
+    subject: "subject-other",
+    authVersion: "v9",
+  });
+  const mismatch = await failedText(() =>
+    mismatchHost.chat("A", { model: "gemini-helium-high", messages: [{ role: "user", content: "bad vault secret" }] }),
+  );
+  expect(mismatch.failed).toBe(true);
+  expect(mismatchHost.upstream.generateCalls.length).toBe(0);
 });
 
 test("A13 fails closed when the secret store is unavailable, read-only, plaintext-only or host auth writes are refused", async () => {
@@ -869,6 +1013,41 @@ test("A13 fails closed when the secret store is unavailable, read-only, plaintex
     expect(JSON.stringify(Array.from(host.secretStore.map.entries()))).toBe(beforeSecrets);
     expect(host.secretStore.map.has("og-cred-subject-A")).toBe(false);
     expect(host.secretInAuthFile).toBe(false);
+  }
+
+  {
+    const store = new FakeSecretStore();
+    const ref = "race-ref";
+    store.seed(ref, {
+      accessToken: "old-access",
+      refreshToken: "old-refresh",
+      expiresAt: T + 3600_000,
+      authVersion: "v1",
+    });
+    const originalGet = store.get.bind(store);
+    let raced = false;
+    store.get = async (key: string) => {
+      const value = await originalGet(key);
+      if (!raced && key === ref) {
+        raced = true;
+        store.map.set(ref, {
+          accessToken: "new-v2-access",
+          refreshToken: "new-v2-refresh",
+          expiresAt: T + 7200_000,
+          authVersion: "v2",
+        });
+      }
+      return value;
+    };
+    const vault = createCredentialVault(store);
+    const updated = await vault.updateIfVersion(ref, "v1", {
+      accessToken: "stale-v1-access",
+      refreshToken: "stale-v1-refresh",
+      expiresAt: T + 3600_000,
+    });
+    expect(updated).toBe(false);
+    expect(store.map.get(ref)?.accessToken).toBe("new-v2-access");
+    expect(store.map.get(ref)?.authVersion).toBe("v2");
   }
 });
 

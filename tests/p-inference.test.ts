@@ -263,20 +263,22 @@ test("P05 streams incremental SSE across byte-split UTF-8 with one id, one termi
     },
   });
   host.upstream.setGenerateHandler("A", () => new Response(upstreamStream, { status: 200, headers: { "content-type": "text/event-stream" } }));
-  const response = await host.chat("A", {
+  // Start the request first; the host/plugin validates the first SSE frame
+  // before returning a 200 response (P06). Deliver the first frame while
+  // the request is in flight, then read the first segment before frame 2.
+  const pendingResponse = host.chat("A", {
     model: "gemini-helium-high",
     stream: true,
     messages: [{ role: "user", content: "hi" }],
   });
-  expect(response.status).toBe(200);
-  expect(response.headers.get("content-type") ?? "").toContain("text/event-stream");
-  const reader = response.body!.getReader();
+  pendingResponse.catch(() => undefined);
+  let reader: ReadableStreamDefaultReader<Uint8Array> | undefined;
   let downstream = "";
   const readUntil = async (needle: string): Promise<void> => {
     const deadline = Date.now() + 1500;
     while (!downstream.includes(needle)) {
       if (Date.now() > deadline) throw new Error(`timeout waiting for ${needle}; got ${downstream}`);
-      const { value, done } = await reader.read();
+      const { value, done } = await reader!.read();
       if (done) break;
       downstream += decoder.decode(value, { stream: true });
     }
@@ -292,11 +294,14 @@ test("P05 streams incremental SSE across byte-split UTF-8 with one id, one termi
     const niBytes = encoder.encode("你");
     const niIndex = indexOfBytes(bytes1, niBytes);
     const split = niIndex >= 0 ? niIndex + 1 : Math.floor(bytes1.length / 2);
-    const firstRead = readUntil("你");
     upstreamController.enqueue(bytes1.slice(0, split));
     await new Promise((resolve) => setTimeout(resolve, 10));
     upstreamController.enqueue(bytes1.slice(split));
-    await withTimeout(firstRead, 1500, "first SSE segment");
+    const response = await withTimeout(pendingResponse, 1500, "SSE response after first frame");
+    expect(response.status).toBe(200);
+    expect(response.headers.get("content-type") ?? "").toContain("text/event-stream");
+    reader = response.body!.getReader();
+    await withTimeout(readUntil("你"), 1500, "first SSE segment");
     expect(downstream).toContain("你");
     expect(downstream).not.toContain("好");
 
@@ -354,7 +359,7 @@ test("P05 streams incremental SSE across byte-split UTF-8 with one id, one termi
     expect(usage?.prompt_tokens_details?.cached_tokens).toBe(4);
     expect(host.upstream.generateCalls.at(-1)?.url).toContain("streamGenerateContent?alt=sse");
   } finally {
-    await reader.cancel().catch(() => undefined);
+    await reader?.cancel().catch(() => undefined);
     try {
       upstreamController.close();
     } catch {
@@ -442,17 +447,34 @@ test("P06 rejects invalid upstream JSON before delivery with 502 and ends broken
     expect(name.length).toBeGreaterThan(0);
   }
 
-  host.upstream.setGenerateHandler("A", () => sseResponse("data: [DONE]\n\n"));
-  const doneOnly = await host.chat("A", { ...request, stream: true });
-  expect(doneOnly.status).toBe(502);
-  const doneOnlyBody = await doneOnly.text().catch(() => "");
-  expect(doneOnlyBody).not.toContain("[DONE]");
-
-  host.upstream.setGenerateHandler("A", () => sseResponse(""));
-  const emptyStream = await host.chat("A", { ...request, stream: true });
-  expect(emptyStream.status).toBe(502);
-
   const sentinel = "access-1";
+  const delayedStream = (chunks: Uint8Array[], options: { error?: Error; delayMs?: number } = {}): Response => {
+    const stream = new ReadableStream<Uint8Array>({
+      async start(controller) {
+        await new Promise((resolve) => setTimeout(resolve, options.delayMs ?? 20));
+        for (const chunk of chunks) controller.enqueue(chunk);
+        if (options.error) controller.error(options.error);
+        else controller.close();
+      },
+    });
+    return new Response(stream, { status: 200, headers: { "content-type": "text/event-stream" } });
+  };
+  const preDeliveryCases: Array<[string, () => Response]> = [
+    ["delayed-only-done", () => delayedStream([new TextEncoder().encode("data: [DONE]\n\n")])],
+    ["delayed-empty", () => delayedStream([])],
+    ["delayed-bad-first-frame", () => delayedStream([new TextEncoder().encode("data: {bad\n\n")])],
+    ["delayed-first-read-error", () => delayedStream([], { error: new Error(`reader failed ${sentinel}`) })],
+  ];
+  for (const [name, handler] of preDeliveryCases) {
+    host.upstream.setGenerateHandler("A", handler);
+    const response = await host.chat("A", { ...request, stream: true });
+    expect(response.status).toBe(502);
+    const text = await response.text().catch(() => "");
+    expect(text).not.toContain("[DONE]");
+    expect(text).not.toContain(sentinel);
+    expect(name.length).toBeGreaterThan(0);
+  }
+
   host.upstream.setGenerateHandler("A", () =>
     jsonResponse({
       response: {
@@ -465,22 +487,36 @@ test("P06 rejects invalid upstream JSON before delivery with 502 and ends broken
   const unknownText = await unknownFinish.text();
   expect(unknownText).not.toContain(sentinel);
 
+  // After delivery: downstream receives the first text segment, then the
+  // upstream breaks. The stream must end with an error/no success terminal
+  // and must not replay or start a new generation.
   const generateBefore = host.upstream.generateCalls.length;
-  host.upstream.setGenerateHandler("A", () => {
-    const stream = new ReadableStream<Uint8Array>({
-      start(controller) {
-        controller.enqueue(new TextEncoder().encode(sseFrame({ response: { candidates: [{ content: { parts: [{ text: "你" }] } }] } })));
-        controller.error(new Error("connection reset"));
-      },
-    });
-    return new Response(stream, { status: 200, headers: { "content-type": "text/event-stream" } });
+  const encoder = new TextEncoder();
+  let controller!: ReadableStreamDefaultController<Uint8Array>;
+  const stream = new ReadableStream<Uint8Array>({
+    start(c) {
+      controller = c;
+    },
   });
-  const broken = await host.chat("A", { ...request, stream: true });
+  host.upstream.setGenerateHandler("A", () => new Response(stream, { status: 200, headers: { "content-type": "text/event-stream" } }));
+  const pending = host.chat("A", { ...request, stream: true });
+  pending.catch(() => undefined);
+  controller.enqueue(encoder.encode(sseFrame({ response: { candidates: [{ content: { parts: [{ text: "你" }] } }] } })));
+  const broken = await withTimeout(pending, 1500, "response after first delivered frame");
   expect(broken.status).toBe(200);
-  let brokenText = "";
+  const reader = broken.body!.getReader();
+  const first = await withTimeout(reader.read(), 1500, "first delivered segment");
+  const firstText = new TextDecoder().decode(first.value ?? new Uint8Array());
+  expect(firstText).toContain("你");
+  controller.error(new Error(`connection reset ${sentinel}`));
+  let brokenText = firstText;
   let brokenError = "";
   try {
-    brokenText = await broken.text();
+    for (;;) {
+      const next = await reader.read();
+      if (next.done) break;
+      if (next.value) brokenText += new TextDecoder().decode(next.value);
+    }
   } catch (error) {
     brokenError = error instanceof Error ? `${error.message} ${String(error.stack ?? "")}` : String(error);
   }
@@ -653,15 +689,16 @@ test("P08 applies backpressure, cancels upstream on disconnect, times out distin
   );
   const output3 = transformUpstreamToChatSse(upstream3, { model: "gemini-helium-high", now: () => T, timeoutMs: 30 });
   const reader3 = output3.body!.getReader();
-  let ended = "";
+  let timeoutError: unknown;
   try {
-    const next = await withTimeout(reader3.read(), 1000, "stream timeout termination");
-    if (next.done) ended = "done";
-    else ended = "data";
+    await withTimeout(reader3.read(), 1000, "stream timeout termination");
   } catch (error) {
-    ended = error instanceof Error ? error.message : String(error);
+    timeoutError = error;
   }
-  expect(ended).toMatch(/timeout|timed out/i);
+  expect(timeoutError).toBeDefined();
+  const timeoutRecord = timeoutError as { code?: string; message?: string };
+  expect(timeoutRecord.code ?? "").toMatch(/upstream_timeout/);
+  expect(timeoutRecord.message ?? "").toMatch(/timeout|timed out|超时/i);
   await waitUntil(() => cancelled3, 1000, "upstream cancellation on timeout");
 
   const recovered = transformUpstreamToChatSse(
@@ -678,15 +715,13 @@ test("P08 applies backpressure, cancels upstream on disconnect, times out distin
   expect(recoveredText).toContain("[DONE]");
 
   {
-    const host = await createFakeHost({ settings: { requestTimeoutMs: 40 } });
+    const host = await createFakeHost({ pluginOptions: { requestTimeoutMs: 40 } });
     host.upstream.setModelsResponse("A", availableModelsRaw(["gemini-helium-high"]));
     let cancelledUpstream = false;
     host.upstream.setGenerateHandler("A", () => {
       const stream = new ReadableStream<Uint8Array>({
-        start(controller) {
-          controller.enqueue(
-            encoder.encode(sseFrame({ response: { candidates: [{ content: { parts: [{ text: "first" }] } }] } })),
-          );
+        start() {
+          // never sends the first frame
         },
         cancel() {
           cancelledUpstream = true;
@@ -694,25 +729,17 @@ test("P08 applies backpressure, cancels upstream on disconnect, times out distin
       });
       return new Response(stream, { status: 200, headers: { "content-type": "text/event-stream" } });
     });
-    let timedOut = false;
-    try {
-      const response = await withTimeout(
-        host.chat("A", { model: "gemini-helium-high", stream: true, messages: [{ role: "user", content: "timeout" }] }),
-        800,
-        "plugin stream request timeout",
-      );
-      if (response.status >= 400) {
-        timedOut = true;
-      } else {
-        const text = await withTimeout(response.text().catch(() => ""), 800, "plugin stream body timeout");
-        timedOut = /timeout|timed out|504|408/i.test(text) || text.length === 0;
-      }
-    } catch (error) {
-      timedOut = true;
-      expect(String(error)).toMatch(/timeout|timed out|abort|504|408/i);
-    }
-    expect(timedOut).toBe(true);
-    await waitUntil(() => cancelledUpstream, 1000, "upstream cancelled on plugin timeout");
+    const startedAt = Date.now();
+    const response = await withTimeout(
+      host.chat("A", { model: "gemini-helium-high", stream: true, messages: [{ role: "user", content: "timeout" }] }),
+      800,
+      "plugin stream pre-delivery timeout",
+    );
+    expect(Date.now() - startedAt).toBeLessThan(400);
+    expect(response.status).toBe(504);
+    const body = (await response.json()) as { error?: { code?: string } };
+    expect(body.error?.code).toBe("upstream_timeout");
+    await waitUntil(() => cancelledUpstream, 1000, "upstream cancelled on plugin pre-delivery timeout");
     host.upstream.setGenerateHandler("A", () =>
       jsonResponse({ response: { candidates: [{ content: { parts: [{ text: "ok" }] }, finishReason: "STOP" }] } }),
     );
@@ -725,7 +752,50 @@ test("P08 applies backpressure, cancels upstream on disconnect, times out distin
   }
 
   {
-    const host = await createFakeHost({ settings: { requestTimeoutMs: 40 } });
+    const host = await createFakeHost({ pluginOptions: { requestTimeoutMs: 40 } });
+    host.upstream.setModelsResponse("A", availableModelsRaw(["gemini-helium-high"]));
+    let cancelledAfterFirst = false;
+    let controller!: ReadableStreamDefaultController<Uint8Array>;
+    host.upstream.setGenerateHandler("A", () => {
+      const stream = new ReadableStream<Uint8Array>({
+        start(c) {
+          controller = c;
+        },
+        cancel() {
+          cancelledAfterFirst = true;
+        },
+      });
+      return new Response(stream, { status: 200, headers: { "content-type": "text/event-stream" } });
+    });
+    const pending = host.chat("A", {
+      model: "gemini-helium-high",
+      stream: true,
+      messages: [{ role: "user", content: "timeout after first" }],
+    });
+    pending.catch(() => undefined);
+    controller.enqueue(
+      encoder.encode(sseFrame({ response: { candidates: [{ content: { parts: [{ text: "first" }] } }] } })),
+    );
+    const response = await withTimeout(pending, 1000, "stream response after first frame");
+    expect(response.status).toBe(200);
+    const streamReader = response.body!.getReader();
+    const first = await withTimeout(streamReader.read(), 1000, "first segment");
+    expect(decoder.decode(first.value ?? new Uint8Array())).toContain("first");
+    let streamTimeout: unknown;
+    try {
+      await withTimeout(streamReader.read(), 1000, "post-first stream timeout");
+    } catch (error) {
+      streamTimeout = error;
+    }
+    expect(streamTimeout).toBeDefined();
+    const record = streamTimeout as { code?: string; message?: string };
+    expect(record.code ?? "").toBe("upstream_timeout");
+    expect(record.message ?? "").toMatch(/timeout|timed out|超时/i);
+    await waitUntil(() => cancelledAfterFirst, 1000, "upstream cancelled after first-frame timeout");
+  }
+
+  {
+    const host = await createFakeHost({ pluginOptions: { requestTimeoutMs: 40 } });
     host.upstream.setModelsResponse("A", availableModelsRaw(["gemini-helium-high"]));
     let cancelledJson = false;
     host.upstream.setGenerateHandler("A", () => {
@@ -739,19 +809,71 @@ test("P08 applies backpressure, cancels upstream on disconnect, times out distin
       });
       return new Response(stream, { status: 200, headers: { "content-type": "application/json" } });
     });
-    let jsonTimedOut = false;
-    try {
-      const response = await withTimeout(
-        host.chat("A", { model: "gemini-helium-high", messages: [{ role: "user", content: "json timeout" }] }),
-        800,
-        "plugin JSON request timeout",
-      );
-      jsonTimedOut = response.status >= 400;
-    } catch {
-      jsonTimedOut = true;
-    }
-    expect(jsonTimedOut).toBe(true);
+    const startedAt = Date.now();
+    const response = await withTimeout(
+      host.chat("A", { model: "gemini-helium-high", messages: [{ role: "user", content: "json timeout" }] }),
+      800,
+      "plugin JSON request timeout",
+    );
+    expect(Date.now() - startedAt).toBeLessThan(400);
+    expect(response.status).toBe(504);
+    const body = (await response.json()) as { error?: { code?: string } };
+    expect(body.error?.code).toBe("upstream_timeout");
     await waitUntil(() => cancelledJson, 1000, "upstream JSON cancelled on plugin timeout");
+  }
+
+  {
+    const host = await createFakeHost({ pluginOptions: { requestTimeoutMs: 40 } });
+    host.upstream.setModelsResponse("A", availableModelsRaw(["gemini-helium-high"]));
+    let slowCancelled = false;
+    host.upstream.setGenerateHandler("A", () => {
+      const stream = new ReadableStream<Uint8Array>({
+        start(controller) {
+          controller.enqueue(encoder.encode('{"error":{"message":"service unavailable"'));
+        },
+        cancel() {
+          slowCancelled = true;
+        },
+      });
+      return new Response(stream, { status: 503, headers: { "content-type": "application/json" } });
+    });
+    const startedAt = Date.now();
+    const response = await withTimeout(
+      host.chat("A", { model: "gemini-helium-high", messages: [{ role: "user", content: "slow 503" }] }),
+      800,
+      "plugin non-2xx body timeout",
+    );
+    expect(Date.now() - startedAt).toBeLessThan(400);
+    expect([503, 504]).toContain(response.status);
+    await waitUntil(() => slowCancelled, 1000, "slow non-2xx body cancelled");
+  }
+
+  {
+    const host = await createFakeHost({ pluginOptions: { requestTimeoutMs: 500 } });
+    host.upstream.setModelsResponse("A", availableModelsRaw(["gemini-helium-high"]));
+    let pulls = 0;
+    let hugeCancelled = false;
+    host.upstream.setGenerateHandler("A", () => {
+      const stream = new ReadableStream<Uint8Array>({
+        pull(controller) {
+          pulls += 1;
+          controller.enqueue(encoder.encode("x".repeat(1024 * 1024)));
+          if (pulls >= 20) controller.close();
+        },
+        cancel() {
+          hugeCancelled = true;
+        },
+      });
+      return new Response(stream, { status: 503, headers: { "content-type": "text/plain" } });
+    });
+    const response = await withTimeout(
+      host.chat("A", { model: "gemini-helium-high", messages: [{ role: "user", content: "huge 503" }] }),
+      1500,
+      "plugin huge non-2xx body",
+    );
+    expect([503, 502]).toContain(response.status);
+    expect(pulls).toBeLessThan(20);
+    expect(hugeCancelled || pulls <= 9).toBe(true);
   }
 });
 
@@ -1416,6 +1538,170 @@ test("P12 rejects orphan, duplicate and unsafe continuations and never borrows s
   );
   expect(afterFailedStream).toBe(true);
   expect(failedStreamHost.upstream.generateCalls.length).toBe(1);
+
+  // Same first prompt in two different host sessions (X-Magpie-Session) must
+  // not share cached tool signatures.
+  const sessionHost = await createFakeHost({ accounts: [accountSeed("A", { expires: T + 24 * 3600_000 })] });
+  sessionHost.upstream.setModelsResponse("A", availableModelsRaw(["gemini-helium-high"]));
+  let sessionCall = 0;
+  sessionHost.upstream.setGenerateHandler("A", () => {
+    sessionCall += 1;
+    if (sessionCall === 1) {
+      return jsonResponse({
+        response: {
+          candidates: [
+            {
+              content: {
+                parts: [
+                  {
+                    functionCall: { id: "call-1", name: "weather", args: { city: "Beijing" } },
+                    thoughtSignature: "sig-session-bound",
+                  },
+                ],
+              },
+              finishReason: "STOP",
+            },
+          ],
+        },
+      });
+    }
+    return jsonResponse({ response: { candidates: [{ content: { parts: [{ text: "done" }] }, finishReason: "STOP" }] } });
+  });
+  const firstSession = await sessionHost.chat(
+    "A",
+    {
+      model: "gemini-helium-high",
+      tools: [WEATHER_TOOL],
+      messages: [{ role: "user", content: "same prompt" }],
+    },
+    { headers: { "x-magpie-session": "ses-1" } },
+  );
+  expect(firstSession.status).toBe(200);
+  const sessionBefore = sessionHost.upstream.generateCalls.length;
+  const crossHeader = await rejectedOr4xx(() =>
+    sessionHost.chat(
+      "A",
+      {
+        model: "gemini-helium-high",
+        tools: [WEATHER_TOOL],
+        messages: [
+          { role: "user", content: "same prompt" },
+          {
+            role: "assistant",
+            content: null,
+            tool_calls: [{ id: "call-1", type: "function", function: { name: "weather", arguments: '{"city":"Beijing"}' } }],
+          },
+          { role: "tool", tool_call_id: "call-1", content: '{"temp":20}' },
+        ],
+      },
+      { headers: { "x-magpie-session": "ses-2" } },
+    ),
+  );
+  expect(crossHeader).toBe(true);
+  expect(sessionHost.upstream.generateCalls.length).toBe(sessionBefore);
+  const crossHeaderInline = await rejectedOr4xx(() =>
+    sessionHost.chat(
+      "A",
+      {
+        model: "gemini-helium-high",
+        tools: [WEATHER_TOOL],
+        messages: [
+          { role: "user", content: "same prompt" },
+          {
+            role: "assistant",
+            content: null,
+            tool_calls: [
+              {
+                id: "call-1",
+                type: "function",
+                function: { name: "weather", arguments: '{"city":"Beijing"}' },
+                extra_content: { google: { thought_signature: "sig-session-bound" } },
+              },
+            ],
+          },
+          { role: "tool", tool_call_id: "call-1", content: '{"temp":20}' },
+        ],
+      },
+      { headers: { "x-magpie-session": "ses-3" } },
+    ),
+  );
+  expect(crossHeaderInline).toBe(true);
+  expect(sessionHost.upstream.generateCalls.length).toBe(sessionBefore);
+
+  // SignatureStore unit contract: session isolation, duplicate-id safety,
+  // expiry cleanup and bounded whole-conversation capacity.
+  const callA = { id: "call-1", name: "weather", arguments: '{"city":"Beijing"}', args: { city: "Beijing" } };
+  const sessionStore = new SignatureStore();
+  sessionStore.remember(
+    "A",
+    "gemini-helium-high",
+    [{ ...callA, signature: "sig-session-1" }],
+    { conversationKey: "ses-1", expiresAt: T + 3600_000 },
+  );
+  expect(sessionStore.resolve("A", "gemini-helium-high", callA, T, "ses-1")).toBe("sig-session-1");
+  expect(sessionStore.resolve("A", "gemini-helium-high", callA, T, "ses-2")).toBeUndefined();
+  expect(sessionStore.resolve("A", "gemini-helium-high", callA, T)).toBeUndefined();
+
+  const dupStore = new SignatureStore();
+  dupStore.remember(
+    "A",
+    "m",
+    [{ id: "dup", name: "weather", arguments: '{"city":"A"}', args: { city: "A" }, signature: "sig-A" }],
+    { conversationKey: "conv-1", expiresAt: T + 3600_000 },
+  );
+  dupStore.remember(
+    "A",
+    "m",
+    [{ id: "dup", name: "weather", arguments: '{"city":"B"}', args: { city: "B" }, signature: "sig-B" }],
+    { conversationKey: "conv-2", expiresAt: T + 3600_000 },
+  );
+  expect(
+    dupStore.resolve(
+      "A",
+      "m",
+      { id: "dup", name: "weather", arguments: '{"city":"A"}', args: { city: "A" } },
+      T,
+      "conv-1",
+    ),
+  ).toBe("sig-A");
+
+  const expiryStore = new SignatureStore();
+  expiryStore.remember(
+    "A",
+    "m",
+    [{ id: "expired", name: "weather", arguments: '{"x":1}', args: { x: 1 }, signature: "sig-expired" }],
+    { conversationKey: "conv-exp", expiresAt: T - 1 },
+  );
+  const beforeExpiryCount = (expiryStore.snapshot() as unknown[]).length;
+  expect(
+    expiryStore.resolve("A", "m", { id: "expired", name: "weather", arguments: '{"x":1}', args: { x: 1 } }, T, "conv-exp"),
+  ).toBeUndefined();
+  expect((expiryStore.snapshot() as unknown[]).length).toBeLessThan(beforeExpiryCount);
+
+  const capStore = new SignatureStore();
+  for (let index = 0; index < 150; index += 1) {
+    const conversation = `conv-${index}`;
+    capStore.remember(
+      "A",
+      "m",
+      [
+        { id: `c-${index}-a`, name: "weather", arguments: JSON.stringify({ i: index, k: "a" }), args: { i: index, k: "a" }, signature: `sig-${index}-a` },
+        { id: `c-${index}-b`, name: "weather", arguments: JSON.stringify({ i: index, k: "b" }), args: { i: index, k: "b" }, signature: `sig-${index}-b` },
+      ],
+      { conversationKey: conversation, expiresAt: T + 3600_000 },
+    );
+  }
+  const snapshot = capStore.snapshot() as unknown[];
+  expect(snapshot.length).toBeLessThanOrEqual(256);
+  expect(
+    capStore.resolve("A", "m", { id: "c-0-a", name: "weather", arguments: '{"i":0,"k":"a"}', args: { i: 0, k: "a" } }, T, "conv-0"),
+  ).toBeUndefined();
+  expect(
+    capStore.resolve("A", "m", { id: "c-0-b", name: "weather", arguments: '{"i":0,"k":"b"}', args: { i: 0, k: "b" } }, T, "conv-0"),
+  ).toBeUndefined();
+  expect(
+    capStore.resolve("A", "m", { id: "c-149-a", name: "weather", arguments: '{"i":149,"k":"a"}', args: { i: 149, k: "a" } }, T, "conv-149"),
+  ).toBe("sig-149-a");
 });
 
 test("P13 accepts OTHER only for Claude with complete tool calls and rejects OTHER without tools or for non-Claude", () => {
@@ -1542,6 +1828,9 @@ test("P14 rejects malformed requests, oversized message/tool lists, invalid role
     { type: "object", properties: {}, required: "city" },
     { type: "object", properties: {}, additionalProperties: "yes" },
     { type: "object", properties: {}, enum: "not-array" },
+    { type: "object", properties: { city: { type: "not-a-type" } } },
+    { type: "object", properties: { nested: { type: "object", properties: { x: { type: 42 } } } } },
+    { type: "object", properties: {}, required: ["city", 1] },
   ]) {
     expectBad(() =>
       buildGenerateRequest({

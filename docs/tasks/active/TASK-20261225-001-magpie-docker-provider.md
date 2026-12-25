@@ -163,7 +163,26 @@ In Progress
   - Docker 与文档：冒烟按 UID、Bun、加载、健康、登录、模型、额度、JSON、SSE、两轮工具逐步执行并校验失败分支；重建校验 `/config/magpie/settings.json` 与 `/config/magpie/plugin-auth.json` 的期望设置/身份并独立探测刷新与推理；回滚先恢复备份到全新隔离卷、保留原卷、只读挂载插件并按固定版本启动，健康失败时清理回滚容器；中文文档改用 3425 端口、`/magpie` 入口、`/config/magpie` 路径、`runtimes/bun`、`plugin-auth.json`、`plugin add`/`plugins.json`，删除清空原卷与未证实缓存/路由声明。
 - 测试契约问题（未修改测试）：`tests/d-delivery.test.ts` D04 第 542–543 行要求 `adapter.operationKinds` 含 `"inference"`，但同一文件 `FakeDockerAdapter` 的推理分支（第 222–224 行）只记录 `"json"`，任何输入都不会产生 `"inference"`；实现已独立探测刷新与推理，D04 在该断言之前的所有断言均通过。
 
+### 第二次审查退回测试阶段（第三轮，进行中）
+
+- 根据第二次独立审查意见继续修正测试契约并补充回归，未修改 `src/`：
+  - D 组改为严格匹配 Magpie v0.1.7582 真实接口：`/magpie plugin add <单一路径>`、`/magpie plugin login omnigravity`、`/magpie healthcheck`、`/magpie quota [refresh] omnigravity --json`、`/magpie provider refresh omnigravity`、`/magpie models`、版本化 Bun 路径 `/config/magpie/runtimes/bun/<版本>/magpie-bun`、`/`、`/v1/models`、`/v1/magpie/quotas`、`/v1/chat/completions`、`/config/magpie/settings.json`、`/config/magpie/plugin-auth.json`；虚构命令/路由（`plugin models/quota/json/sse/tools`、`/magpie/healthcheck|refresh|chat`、`--path`、裸 `bun`）会被适配器拒绝并记录，D03/D04 断言无拒绝操作。D04 统一记录 `inference` 并断言第二个容器在 `refresh` 之后独立推理，补 `inferenceFails`、身份诱饵不匹配、真实卷快照比较；D06 原卷与备份内容不同、重复回滚生成互异新卷、恢复后校验 UID 65532 可写、只读插件挂载、成功实例保持运行并复测加载/健康/模型/推理，覆盖备份缺失、健康失败、推理失败清理；D05 文档断言真实命令/路径/端口并禁止旧虚构命令、8080、清空原卷、固定回滚卷名与未证实声明。
+  - 模拟宿主按 host.js 实际契约修正：移除 `magpie.hostCapabilities`，`magpie.options/option` 只返回插件声明的布尔选项，设置走第二参数 package options；`client.auth.set` 为按 `keyFor` 替换且有副作用，`client.auth.get` 为 `{data:undefined}` stub，移除 `pendingAuthWrites` 与主动 `auth_changed`；callback 保存实现 `keptAs`（拒绝仅 credentialRef 的成功结果）；loader `getAuth` 返回当前记录或 undefined。新增 `real_host.ts` 模拟真实输入形状（无 runtime/hostCapabilities），H04/A01 验证真实形状下不兼容项与未确认能力明确阻塞、不注册 Provider、零外联。`scheduler_host` 更名并标注为模拟单一调度算法契约，H04 另验真实宿主无法表达的 routing 约束必须阻塞，R/M15 标题与断言区分模拟算法与宿主可表达能力。
+  - 推理/流：P05 先启动请求并在首帧到达后才断言首段可读，再发第二帧；P06 单列延迟仅 DONE、延迟空流、延迟坏首帧、首读异常均须交付前 502 且不重放，交付后断流确认下游先收到首段；P08 收紧超时为特定 `upstream_timeout`/504，增加首帧前、首帧后流超时、JSON 超时、慢 503 响应体超时/取消与大响应体有界读取；H06 增加 reader.read 抛带哨兵异常（交付前与交付后）不泄露。P12 增加同提示不同 `X-Magpie-Session` 跨会话拒绝、重复 id 不覆盖、过期清理与容量/整段对话淘汰；P14 增加嵌套 schema `type:"not-a-type"` 等校验；M03 增加未入选择器历史 Gemini 仅精确可调、禁止裸家族/默认档/别名命中。
+  - 凭据/额度/调度：A 组增加真实形状登录阻塞、auth.set path.id 必须为 Provider ID、auth.get stub 不被依赖、刷新后 vault 立即持久化且二次刷新使用轮换后的一次性 refresh token、刷新响应 scope 降权拒绝、库中主体/版本不符且过期拒绝生成、`updateIfVersion` 并发竞争不覆盖新版本、token 交换等待中取消无半发布；Q11 增加 `usageCmdOnly:true` 属于自动读取、`allowQuotaAutoRead:false` 时不请求额度；R12 增加 shared project `quota will reset after` 优先判定为 `project_rate_limited` 且端到端不切换账号。
+- 当前实现尚未按本轮新增回归修复，测试预期保持失败；真实 Docker 引擎冒烟、真实 Magpie 宿主与真实上游联调仍未验收，模拟测试通过不代表可安装运行。
+
 ## Verification
+
+### 第二次审查退回测试阶段（第三轮，2026-12-25）
+
+- `npx tsc --noEmit`：通过（仅修改 `tests/` 与任务记录，未修改 `src/`）。
+- `bun test`（Bun 1.5.0）：86 项运行完成，**51 项通过、35 项失败**，1413 个断言，无未处理 Promise 拒绝。
+  - 通过项：H01、H03、A02、A04、A08、A11、A16、M01、M02、M04、M06–M14、Q01–Q09、R01–R06、R09、R10、R13、R14、P01–P05、P07、P09、P10、P13、D01、D02、D07、D08。
+  - 失败项对应当前实现尚未修复的审查缺陷：真实宿主形状未阻塞且无能力字段仍注册（H04/A01）；模拟宿主真实 `auth.get` stub、`auth.set` 替换路径与 `keptAs` 导致 H02/H05/A03/A05/A07/A09/A10/A12/A13/A14/A15/P06/P11/P15 等失败（含重登/退出/持久化/半发布）；package options 第二参数被丢弃（A06/M05/Q10/Q11/P08/R15）；历史 Gemini 可被裸家族命中（M03）；嵌套 schema 类型未校验（P14）；签名缓存重复 id/容量/过期/会话（P12）；延迟仅 DONE/首读异常未 502（P06/H06）；插件入口超时与非 2xx 响应体无界（P08）；shared project 限流被误判为账号限流（R12）；Docker 冒烟/重建/文档/回滚仍使用虚构命令、错误路径、固定回滚卷名、未校验 UID 可写与独立复测（D03–D06）。
+  - 未出现导入、语法或依赖错误；未执行真实 Docker 引擎冒烟（引擎未运行）、真实 Magpie 宿主或真实上游联调；未使用真实账号、生产卷或 VPS；真实 OAuth 应用与内部 API 许可仍阻塞，以上均标为未验收。
+
+## Git
 
 ### 测试阶段（2026-12-25）
 

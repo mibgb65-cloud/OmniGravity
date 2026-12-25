@@ -1,11 +1,12 @@
 import { test, expect } from "bun:test";
 import { createFakeHost } from "./helpers/fake_host";
-import { accountSeed, availableModelsRaw, baseHostCapabilities, errorJson, generateResponseJson, jsonResponse } from "./helpers/fixtures";
+import { accountSeed, availableModelsRaw, baseHostCapabilities, errorJson, generateResponseJson, jsonResponse, sseFrame } from "./helpers/fixtures";
 import { waitUntil } from "./helpers/async";
 import { installConsoleCapture } from "./helpers/env";
 import { PROVIDER_ID, PROVIDER_NPM } from "../src/config";
 import { inspectHostCompatibility } from "../src/host/contract";
 import { isPluginError } from "../src/errors";
+import { createRealShapeHost } from "./helpers/real_host";
 import { redactText, redactValue } from "../src/redact";
 
 async function failedText(fn: () => Promise<unknown>): Promise<{ failed: boolean; text: string }> {
@@ -77,6 +78,9 @@ test("H02 exposes Magpie hooks that use the passed identity, return standard Res
 
   const normal = await host.chat("A", { model: "gemini-helium-high", messages: [{ role: "user", content: "hi" }] });
   expect(normal).toBeInstanceOf(Response);
+  // host.js auth.get is a {data:undefined} stub; models->loader must not rely on it.
+  expect(host.authGetCalls.length).toBe(0);
+  for (const call of host.authSetCalls) expect(call.pathId).toBe(PROVIDER_ID);
   const normalCall = host.upstream.generateCalls.at(-1);
   expect(normalCall?.accountId).toBe("A");
   expect(normalCall?.project).toBe("project-A");
@@ -93,6 +97,7 @@ test("H02 exposes Magpie hooks that use the passed identity, return standard Res
   });
   const controller = new AbortController();
   const pending = host.chat("A", { model: "gemini-helium-high", messages: [{ role: "user", content: "cancel me" }] }, { signal: controller.signal });
+  pending.catch(() => undefined);
   await waitUntil(() => sawSignal !== undefined, 1500, "fetch signal forwarded to upstream");
   controller.abort();
   await expect(pending).rejects.toThrow();
@@ -169,39 +174,38 @@ test("H04 reports concrete host incompatibilities and blocks affected capabiliti
   expect(routingText).toMatch(/routing|queue|balanced|preferred|fixed|retry/i);
   expect(noRouting.blockers.some((blocker) => blocker.code === "routing_unsupported")).toBe(true);
 
-  const incompatibilities: Array<[string, ReturnType<typeof baseHostCapabilities>, string]> = [
-    ["missing-refresh", baseHostCapabilities({ hooks: { authRefresh: false } }), "auth_refresh_missing"],
-    ["disabled", baseHostCapabilities({ providerEnabled: false }), "provider_disabled"],
-    ["quota-forbidden", baseHostCapabilities({ quotaQuery: "forbidden" }), "quota_query_forbidden"],
-    [
-      "routing-unsupported",
-      baseHostCapabilities({
-        routing: {
-          queue: false,
-          balanced: false,
-          preferredTier: false,
-          fixedAccount: false,
-          maxAttempts: 1,
-          retryClassification: false,
-        },
-      }),
-      "routing_unsupported",
-    ],
-  ];
-  for (const [name, capabilities, expectedBlocker] of incompatibilities) {
-    const host = await createFakeHost({ hostCapabilities: capabilities });
-    expect(isPluginError(host.configError)).toBe(true);
-    if (isPluginError(host.configError)) {
-      expect(host.configError.code).toBe("host_incompatible");
-      expect(host.configError.blockers?.join(" ")).toContain(expectedBlocker);
+  const tooManyAttempts = inspectHostCompatibility(
+    baseHostCapabilities({ routing: { maxAttempts: 4 } as never }),
+  );
+  expect(tooManyAttempts.compatible).toBe(false);
+  expect(tooManyAttempts.blockers.some((blocker) => blocker.code === "routing_unsupported")).toBe(true);
+
+  // Real v0.1.7582 host shape: no hostCapabilities field, no runtime.
+  // Required routing/quota/credential capabilities cannot be proven, so the
+  // plugin must explicitly block instead of registering with assumed defaults.
+  const originalFetch = globalThis.fetch;
+  let fetchCalls = 0;
+  globalThis.fetch = (async () => {
+    fetchCalls += 1;
+    throw new Error("network denied in host contract test");
+  }) as unknown as typeof fetch;
+  try {
+    for (const packageOptions of [
+      {},
+      { routing: { mode: "queue", preferredTier: "ultra-20x" } },
+      { routing: { fixedAccount: "A" } },
+    ]) {
+      const real = await createRealShapeHost({ packageOptions });
+      expect(isPluginError(real.configError)).toBe(true);
+      if (isPluginError(real.configError)) {
+        expect(real.configError.code).toMatch(/host_incompatible|host_capabilities_unavailable|routing_unsupported|capability/i);
+        expect((real.configError.blockers ?? []).join(" ")).toMatch(/capab|routing|credential|oauth|store/i);
+      }
+      expect(real.config.provider[PROVIDER_ID]).toBeUndefined();
     }
-    expect(host.config.provider[PROVIDER_ID]).toBeUndefined();
-    expect(host.upstream.calls.length).toBe(0);
-    const usage = await failedText(() => host.usage("A"));
-    expect(usage.failed).toBe(true);
-    expect(usage.text).toMatch(/host_incompatible|宿主不兼容|incompatible|blocked|blockers/i);
-    expect(host.upstream.quotaCalls.length).toBe(0);
-    expect(name.length).toBeGreaterThan(0);
+    expect(fetchCalls).toBe(0);
+  } finally {
+    globalThis.fetch = originalFetch;
   }
 });
 
@@ -362,6 +366,64 @@ test("H06 redacts secret sentinels from logs, errors, config, snapshots and diag
     for (const sentinel of sentinels) {
       expect(faultAll).not.toContain(sentinel);
     }
+
+    const readerSentinel = sentinels[3];
+    const readerHost = await createFakeHost();
+    readerHost.upstream.setModelsResponse("A", availableModelsRaw(["gemini-helium-high"]));
+    readerHost.upstream.setGenerateHandler("A", () => {
+      const stream = new ReadableStream<Uint8Array>({
+        async start(controller) {
+          await new Promise((resolve) => setTimeout(resolve, 15));
+          controller.error(new Error(`reader.read failed ${readerSentinel}`));
+        },
+      });
+      return new Response(stream, { status: 200, headers: { "content-type": "text/event-stream" } });
+    });
+    const preDelivery = await readerHost.chat("A", {
+      model: "gemini-helium-high",
+      stream: true,
+      messages: [{ role: "user", content: "reader error before frame" }],
+    });
+    expect(preDelivery.status).toBe(502);
+    const preDeliveryText = await preDelivery.text().catch(() => "");
+    expect(preDeliveryText).not.toContain(readerSentinel);
+    expect([...readerHost.logs, ...consoleCapture.logs].join("\n")).not.toContain(readerSentinel);
+
+    const afterHost = await createFakeHost();
+    afterHost.upstream.setModelsResponse("A", availableModelsRaw(["gemini-helium-high"]));
+    const encoder = new TextEncoder();
+    let streamController!: ReadableStreamDefaultController<Uint8Array>;
+    const controlled = new ReadableStream<Uint8Array>({
+      start(controller) {
+        streamController = controller;
+      },
+    });
+    afterHost.upstream.setGenerateHandler("A", () => new Response(controlled, { status: 200, headers: { "content-type": "text/event-stream" } }));
+    const pending = afterHost.chat("A", {
+      model: "gemini-helium-high",
+      stream: true,
+      messages: [{ role: "user", content: "reader error after frame" }],
+    });
+    pending.catch(() => undefined);
+    streamController.enqueue(
+      encoder.encode(sseFrame({ response: { candidates: [{ content: { parts: [{ text: "你" }] } }] } })),
+    );
+    const delivered = await pending;
+    expect(delivered.status).toBe(200);
+    const bodyReader = delivered.body!.getReader();
+    await bodyReader.read();
+    streamController.error(new Error(`reader.read failed after frame ${readerSentinel}`));
+    let readerErrorText = "";
+    try {
+      for (;;) {
+        const next = await bodyReader.read();
+        if (next.done) break;
+      }
+    } catch (error) {
+      readerErrorText = error instanceof Error ? `${error.message} ${String(error.stack ?? "")}` : String(error);
+    }
+    expect(readerErrorText).not.toContain(readerSentinel);
+    expect([...afterHost.logs, ...consoleCapture.logs].join("\n")).not.toContain(readerSentinel);
   } finally {
     consoleCapture.restore();
   }

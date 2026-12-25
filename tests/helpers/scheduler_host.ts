@@ -19,7 +19,13 @@ export interface HostSchedulerOptions {
   cooldowns?: CooldownStore;
 }
 
+// Simulated single-scheduler contract harness: this constructs the plugin's
+// SingleScheduler and rebuilds catalogs/quotas in memory for algorithm tests.
+// It is NOT Magpie v0.1.7582's real host routing; host expressibility limits
+// are checked separately in H04 (real host shape must block unsupported
+// routing constraints rather than adding a second scheduler).
 export interface WiredScheduler {
+  simulated: true;
   scheduler: SingleScheduler;
   catalogs: CatalogStore;
   quotas: QuotaStore;
@@ -58,7 +64,7 @@ export async function outcomeFromPluginResponse(response: Response): Promise<Att
   };
 }
 
-export async function wireHostScheduler(host: FakeMagpieHost, options: HostSchedulerOptions): Promise<WiredScheduler> {
+export async function wireSimulatedScheduler(host: FakeMagpieHost, options: HostSchedulerOptions): Promise<WiredScheduler> {
   const accounts: CandidateAccount[] = [];
   const initialCatalogs: ReturnType<typeof parseAvailableModels>[] = [];
   for (const id of options.accountIds) {
@@ -106,7 +112,7 @@ export async function wireHostScheduler(host: FakeMagpieHost, options: HostSched
     refreshQuota: options.refreshQuota,
     maxAttempts: options.maxAttempts,
   });
-  return { scheduler, catalogs, quotas, cooldowns, accounts, generateCalls };
+  return { simulated: true, scheduler, catalogs, quotas, cooldowns, accounts, generateCalls };
 }
 
 export function makeRequest(model = "gemini-helium-high"): ChatCompletionRequest {

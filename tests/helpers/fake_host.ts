@@ -7,7 +7,6 @@ import { PluginError, failure, isPluginError } from "../../src/errors";
 import type {
   AuthCallbackResult,
   AuthRecord,
-  HostCapabilities,
   ModelEntry,
   OAuthAppConfig,
   PluginHooks,
@@ -39,7 +38,7 @@ export interface FakeHostOptions {
   secretStore?: FakeSecretStore;
   oauthApp?: OAuthAppConfig | null;
   settings?: PluginSettings;
-  hostCapabilities?: HostCapabilities;
+  providerOptions?: Record<string, boolean>;
   runtime?: RuntimeDeps;
   accounts?: AccountSeed[];
   loadTwice?: boolean;
@@ -71,6 +70,7 @@ export interface SignInSession {
   cancel?: (reason?: string) => Promise<void> | void;
   finished: boolean;
   cancelled: boolean;
+  scopeKey: string;
   result?: AuthCallbackResult;
   savedAccountId?: string;
 }
@@ -108,13 +108,14 @@ export class FakeMagpieHost {
   readonly pluginInput: MagpiePluginInput;
   readonly plugins: PluginHooks[] = [];
   plugin!: PluginHooks;
-  readonly hostCapabilities: HostCapabilities;
   secretInAuthFile = false;
   authFileWrites = 0;
-  pendingAuthWrites: Array<{ path: { id: string }; body: Record<string, unknown> }> = [];
+  readonly authSetCalls: Array<{ pathId: string; key: string; body: Record<string, unknown> }> = [];
+  readonly authGetCalls: Array<{ pathId: string }> = [];
   configError?: unknown;
   readonly pluginOptions: Record<string, unknown>;
   readonly settings: Record<string, unknown>;
+  readonly providerOptions: Record<string, boolean>;
   private authWriteRefused: boolean;
   private settingsReadError: boolean;
   private activeAccountId?: string;
@@ -137,11 +138,26 @@ export class FakeMagpieHost {
     this.upstream = options.upstream ?? new FakeUpstream(seeds);
     for (const seed of seeds) this.upstream.registerAccount(seed);
     this.secretStore = options.secretStore ?? new FakeSecretStore();
-    this.hostCapabilities = options.hostCapabilities ?? baseHostCapabilities();
     this.authWriteRefused = options.authWriteRefused ?? false;
-    this.pluginOptions = structuredClone((options.pluginOptions ?? options.settings ?? {}) as Record<string, unknown>);
-    this.settings = structuredClone((options.settings ?? {}) as unknown as Record<string, unknown>);
+    this.providerOptions = { ...(options.providerOptions ?? {}) };
     this.settingsReadError = options.settingsReadError ?? false;
+    this.pluginOptions = this.settingsReadError
+      ? (new Proxy(
+          {},
+          {
+            get() {
+              throw new Error("configuration unavailable: cannot read package options");
+            },
+            ownKeys() {
+              throw new Error("configuration unavailable: cannot read package options");
+            },
+            getOwnPropertyDescriptor() {
+              throw new Error("configuration unavailable: cannot read package options");
+            },
+          },
+        ) as Record<string, unknown>)
+      : structuredClone((options.pluginOptions ?? options.settings ?? {}) as Record<string, unknown>);
+    this.settings = structuredClone((options.settings ?? {}) as unknown as Record<string, unknown>);
     this.logger = {
       debug: (...args: unknown[]) => this.logs.push(`DEBUG ${args.map(String).join(" ")}`),
       info: (...args: unknown[]) => this.logs.push(`INFO ${args.map(String).join(" ")}`),
@@ -149,12 +165,23 @@ export class FakeMagpieHost {
       error: (...args: unknown[]) => this.logs.push(`ERROR ${args.map(String).join(" ")}`),
     };
     this.client = this.makeClient();
-    const readSettings = (): Record<string, unknown> => {
-      if (this.settingsReadError) {
-        throw failure("configuration_unavailable", 500, "配置不可用：无法读取 Magpie 插件设置 (configuration unavailable)");
+    const declaredOptions = (): Record<string, boolean> => {
+      const declared = Array.isArray(this.plugin?.auth?.options)
+        ? (this.plugin.auth!.options as Array<{ key?: unknown; default?: unknown }>)
+        : [];
+      const out: Record<string, boolean> = {};
+      for (const option of declared) {
+        if (!option || typeof option.key !== "string" || option.key.length === 0) continue;
+        out[option.key] =
+          typeof this.providerOptions[option.key] === "boolean"
+            ? this.providerOptions[option.key]!
+            : option.default === true;
       }
-      return structuredClone(this.settings);
+      return out;
     };
+    // Offline unit-test double: transport/clock/store/oauthApp are injected via
+    // runtime so tests stay offline. The Magpie-facing fields below follow
+    // host.js's real shape; real-shape contract tests live in real_host.ts.
     const runtime: RuntimeDeps = {
       now: this.clock.now,
       transport: this.upstream.transport,
@@ -168,16 +195,19 @@ export class FakeMagpieHost {
       client: this.client,
       magpie: {
         option: (provider: string, key: string) => {
-          const values = readSettings();
+          const values = declaredOptions();
           return key in values ? values[key] : false;
         },
-        options: (_provider: string) => readSettings(),
+        options: (_provider: string) => declaredOptions(),
+        load: () => true,
+        tag: () => true,
+        usage: () => true,
         account: () => PROVIDER_ID,
-        hostCapabilities: this.hostCapabilities,
         cardActions: true,
         askedOnlySearches: true,
         chatSearches: true,
         searchCards: true,
+        checkinActionRequired: true,
       },
       runtime,
     };
@@ -239,29 +269,32 @@ export class FakeMagpieHost {
     }
   }
 
+  private keyFor(id: string): string {
+    return this.activeAccountId && id === PROVIDER_ID ? this.activeAccountId : id;
+  }
+
   private makeClient(): NonNullable<MagpiePluginInput["client"]> {
     return {
       auth: {
-        set: async ({ path: _path, body }) => {
+        // host.js auth.set replaces the record at keyFor(id) and has side
+        // effects; it is not a preflight check and returns {data:true}.
+        set: async ({ path, body }) => {
           if (this.authWriteRefused) throw new Error("auth store write refused");
-          const accountId = this.activeAccountId;
-          if (!accountId) {
-            this.pendingAuthWrites.push({ path: _path, body });
-            return { ok: true };
+          const id = path?.id;
+          if (typeof id === "string" && body && typeof body === "object") {
+            const key = this.keyFor(id);
+            this.authSetCalls.push({ pathId: id, key, body: structuredClone(body) });
+            this.noteSecretFields(body);
+            this.authFile.set(key, structuredClone(body) as AuthRecord);
+            this.authFileWrites += 1;
           }
-          const current = this.authFile.get(accountId);
-          if (!current) throw new Error(`account ${accountId} was removed`);
-          this.noteSecretFields(body);
-          const merged = { ...current, ...body, type: "oauth" } as AuthRecord;
-          this.authFile.set(accountId, merged);
-          this.authFileWrites += 1;
-          return structuredClone(merged);
+          return { data: true };
         },
-        get: async ({ path: _path }) => {
-          const accountId = this.activeAccountId;
-          if (!accountId) return undefined;
-          const auth = this.authFile.get(accountId);
-          return auth ? structuredClone(auth) : undefined;
+        // host.js makeClient() has no auth.get; the Proxy stub answers
+        // {data:undefined}. A plugin must not use it as an auth read.
+        get: async (input?: { path?: { id?: string } }) => {
+          this.authGetCalls.push({ pathId: input?.path?.id ?? "" });
+          return { data: undefined };
         },
       },
     };
@@ -375,6 +408,7 @@ export class FakeMagpieHost {
       cancel: typeof raw.cancel === "function" ? (raw.cancel as SignInSession["cancel"]) : undefined,
       finished: false,
       cancelled: false,
+      scopeKey: options.account ?? PROVIDER_ID,
     };
     return { ok: true, session };
   }
@@ -388,6 +422,13 @@ export class FakeMagpieHost {
 
   private saveSignInResult(result: AuthCallbackResult): string | undefined {
     if (result.type !== "success") return undefined;
+    // host.js keptAs: an OAuth success is kept only with "refresh" or "key"
+    // in it, or a non-empty string "access" (kept with an empty refresh).
+    // A success carrying only credentialRef/metadata is rejected.
+    const raw = result as unknown as Record<string, unknown>;
+    if (!("refresh" in raw || "key" in raw) && !(typeof raw.access === "string" && raw.access.length > 0)) {
+      throw new Error(`${PROVIDER_ID}'s sign-in gave nothing to keep`);
+    }
     if (this.authWriteRefused) throw new Error("auth store write refused");
     this.noteSecretFields(result);
     let accountId: string | undefined;
@@ -401,20 +442,17 @@ export class FakeMagpieHost {
       }
     }
     accountId = accountId ?? result.accountId ?? result.subject;
-    const auth: AuthRecord = {
-      type: "oauth",
-      credentialRef: result.credentialRef,
-      expires: result.expires,
-      subject: result.subject,
-      accountId,
-      email: result.email,
-      project: result.project,
-      plan: result.plan,
-      tier: result.tier,
-      authVersion: result.authVersion,
-      scopes: result.scopes ? [...result.scopes] : undefined,
+    const { type: _type, provider: _provider, refresh, access, expires, ...extra } = raw;
+    const kept: Record<string, unknown> = {
+      ...(typeof refresh === "string" && refresh.length > 0 ? { refresh } : "refresh" in raw ? { refresh } : {}),
+      ...(typeof access === "string" && access.length > 0 ? { access } : {}),
+      expires,
+      ...extra,
     };
+    if (!("refresh" in kept) && typeof kept.access === "string" && kept.access.length > 0) kept.refresh = "";
+    const auth = { type: "oauth", ...kept, accountId } as AuthRecord;
     this.authFile.set(accountId, auth);
+    if (accountId !== PROVIDER_ID) this.authFile.delete(PROVIDER_ID);
     this.authFileWrites += 1;
     this.accounts.set(accountId, {
       id: accountId,
@@ -441,7 +479,11 @@ export class FakeMagpieHost {
     }
     let result: AuthCallbackResult;
     try {
-      result = await withTimeout(session.callback(code, { signal: session.controller.signal }), 2000, "oauth callback");
+      result = await withTimeout(
+        this.runInAccount(session.scopeKey, () => session.callback(code, { signal: session.controller.signal })),
+        2000,
+        "oauth callback",
+      );
     } catch (error) {
       result = {
         type: "failed",
@@ -631,14 +673,13 @@ export class FakeMagpieHost {
     return this.runInAccount(accountId, async () => {
       const loader = this.plugin.auth?.loader;
       if (typeof loader !== "function") throw new Error("auth.loader hook missing");
+      // host.js authCopy(key): the current record at key, or undefined when
+      // signed out. It does not compare versions and does not throw
+      // auth_changed; the plugin must validate identity itself.
       const getAuth = async (): Promise<AuthRecord> => {
         if (staleDelivery) return structuredClone(baseAuth);
         const current = this.authFile.get(accountId);
-        if (!current) throw failure("account_removed", 404, `account ${accountId} is not signed in`);
-        if (current.credentialRef !== baseAuth.credentialRef || current.authVersion !== baseAuth.authVersion) {
-          throw failure("auth_changed", 401, "host auth identity changed", { category: "auth" });
-        }
-        return structuredClone(current);
+        return current ? structuredClone(current) : (undefined as unknown as AuthRecord);
       };
       return loader(getAuth, this.providerEntry());
     });

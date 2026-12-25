@@ -451,6 +451,9 @@ export class FakeUpstream {
       };
       this.refreshCalls.push(refreshCall);
       await this.delay(account.refreshDelayMs ?? 0, call.signal);
+      // Rotating refresh tokens are single-use: the spent token is no longer
+      // accepted after a successful refresh (unless the vendor omits a new one).
+      if (!account.omitRefreshOnRefresh) account.refreshTokens.delete(refresh);
       const tokens = this.issueTokens(account, { includeRefresh: !account.omitRefreshOnRefresh });
       return jsonResponse({
         access_token: tokens.accessToken,
