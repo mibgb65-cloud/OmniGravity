@@ -2015,7 +2015,15 @@ test("P14 rejects malformed requests, oversized message/tool lists, invalid role
   const validConfig = (valid.envelope.request as any).generationConfig;
   expect(validConfig.topP).toBe(1);
   expect(validConfig.temperature).toBe(2);
-  expect(validConfig.maxOutputTokens).toBe(1);
+  // 与 OmniProxy 一致：Gemini/GPT-OSS 不下发 maxOutputTokens，仅 Claude 下发。
+  expect(validConfig.maxOutputTokens).toBeUndefined();
+  const claude = buildGenerateRequest({
+    request: { ...base, max_tokens: 1 },
+    upstreamModel: "claude-opus-5-5-high",
+    project: "project-A",
+    stream: false,
+  });
+  expect((claude.envelope.request as any).generationConfig.maxOutputTokens).toBe(1);
 
   const host = await createFakeHost();
   host.upstream.setModelsResponse("A", availableModelsRaw(["gemini-helium-high"]));

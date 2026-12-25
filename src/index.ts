@@ -1,4 +1,4 @@
-import { PROVIDER_ID, PROVIDER_API, buildProviderConfigEntry, normalizePluginSettings } from "./config";
+import { PROVIDER_ID, PROVIDER_API, UPSTREAM_USER_AGENT, buildProviderConfigEntry, normalizePluginSettings, parseAllowedCallers, isAntigravityCallerName } from "./config";
 import type { PluginSettings } from "./config";
 import { failure, isPluginError } from "./errors";
 import type { PluginError } from "./errors";
@@ -8,9 +8,11 @@ import { createCredentialVault } from "./auth/credentials";
 import type { CredentialVault } from "./auth/credentials";
 import { CredentialEnvelope } from "./auth/envelope";
 import { offlineRuntime } from "./host/offline";
+import { importedRuntime } from "./host/imported";
 import { HostSessions } from "./host/sessions";
 import { startLoopbackAuthorization, refreshOAuthToken, planForTier } from "./auth/oauth";
 import type { ExistingAuthorization } from "./auth/oauth";
+import { importAuthorization, parseImportEntries } from "./auth/import";
 import { REQUIRED_SCOPES } from "./auth/permissions";
 import { CatalogStore } from "./models/catalog";
 import { resolveModelForAccount } from "./models/naming";
@@ -26,6 +28,7 @@ import {
   transformUpstreamJsonToChat,
 } from "./inference/stream";
 import type {
+  AuthCallbackResult,
   AuthRecord,
   AuthorizationSession,
   ChatCompletionRequest,
@@ -124,6 +127,23 @@ function toPluginFailure(error: unknown): PluginError {
 
 function isAbortError(error: unknown): boolean {
   return error instanceof Error && error.name === "AbortError";
+}
+
+// Magpie 通过 x-magpie-caller-agent 告诉插件请求来自哪个代理；值经过 URL 转义。
+function callerAgentOf(headers: HeadersInit | undefined): string {
+  try {
+    const raw = new Headers(headers).get("x-magpie-caller-agent");
+    if (!raw) return "";
+    let value = raw;
+    try {
+      value = decodeURIComponent(raw);
+    } catch {
+      // 保留原始值，后续按白名单精确匹配
+    }
+    return value.trim().toLowerCase();
+  } catch {
+    return "";
+  }
 }
 
 function isTimeoutError(error: unknown): boolean {
@@ -376,7 +396,9 @@ interface SubjectGeneration {
 
 export const OmniGravityPlugin = async (input: MagpiePluginInput = {}, options?: unknown): Promise<PluginHooks> => {
   const offline = !input.runtime && offlineRuntime(input);
-  const runtime = resolveRuntime(input.runtime ?? (offline || {}));
+  const imported = !input.runtime && !offline && importedRuntime(input);
+  const runtime = resolveRuntime(input.runtime ?? (offline || imported || {}));
+  const allowedCallers = parseAllowedCallers(process.env.OMNIGRAVITY_ALLOWED_CALLERS);
   const sessions = new HostSessions();
   let configError: PluginError | undefined;
   let settings: PluginSettings = {};
@@ -390,8 +412,12 @@ export const OmniGravityPlugin = async (input: MagpiePluginInput = {}, options?:
   if (settings.oauthTimeoutMs !== undefined) runtime.oauthTimeoutMs = settings.oauthTimeoutMs;
   // 能力清单只属于显式注入的契约环境，不是原生 Magpie ABI。
   const capabilities = input.runtime?.host;
-  const compatibility: HostCompatibility = offline && !settings.routing
-    ? { compatible: true, blockers: [], checked: ["offline-only", "account", "auth.lock", "envelope"] }
+  const compatibility: HostCompatibility = (offline || imported) && !settings.routing
+    ? {
+        compatible: true,
+        blockers: [],
+        checked: [imported ? "imported-mode" : "offline-only", "account", "auth.lock", "envelope"],
+      }
     : capabilities
     ? inspectHostCompatibility(capabilities)
     : {
@@ -440,6 +466,8 @@ export const OmniGravityPlugin = async (input: MagpiePluginInput = {}, options?:
   };
 
   const ensureAppAuthorized = (): void => {
+    // 导入模式的凭据自带 OmniProxy 的客户端配置；不新建 OAuth 客户端，也不走授权码登录。
+    if (imported) return;
     const app = runtime.oauthApp;
     if (!app || app.approved !== true || app.internalApiPermitted !== true) {
       throw failure(
@@ -588,31 +616,40 @@ export const OmniGravityPlugin = async (input: MagpiePluginInput = {}, options?:
   const fetchCatalog = async (
     account: { id: string; project: string; authVersion: string },
     secret: SecretRecord,
-    fetchOptions: { force?: boolean; signal?: AbortSignal; now?: number } = {},
+    fetchOptions: { force?: boolean; signal?: AbortSignal; now?: number; tier?: string } = {},
   ) => {
     const fetchRaw = async (): Promise<unknown> => {
       const timeoutMs = settings.catalogTimeoutMs ?? DEFAULT_CATALOG_TIMEOUT_MS;
-      let result: JsonFetchResult;
-      try {
-        result = await fetchJsonWithDeadline(
-          runtime,
-          `${runtime.endpoints.inference}/v1internal:fetchAvailableModels`,
-          {
-            method: "POST",
-            headers: {
-              authorization: `Bearer ${secret.accessToken}`,
-              "content-type": "application/json",
-              accept: "application/json",
+      const tier = typeof fetchOptions.tier === "string" ? fetchOptions.tier.trim() : "";
+      const useEntitlement = tier.length > 0 && tier !== "free-tier" && tier !== "legacy-tier";
+      const request = async (withEntitlement: boolean): Promise<JsonFetchResult> => {
+        try {
+          return await fetchJsonWithDeadline(
+            runtime,
+            `${runtime.endpoints.inference}/v1internal:fetchAvailableModels`,
+            {
+              method: "POST",
+              headers: {
+                authorization: `Bearer ${secret.accessToken}`,
+                "content-type": "application/json",
+                accept: "application/json",
+                "user-agent": UPSTREAM_USER_AGENT,
+              },
+              body: JSON.stringify({
+                project: account.project,
+                ...(withEntitlement ? { entitlement: { userTier: tier } } : {}),
+              }),
             },
-            body: JSON.stringify({ project: account.project }),
-          },
-          timeoutMs,
-          fetchOptions.signal,
-        );
-      } catch (error) {
-        if (isTimeoutError(error) || isAbortError(error)) throw error;
-        throw failure("catalog_unavailable", 502, "模型目录不可用 catalog unavailable");
-      }
+            timeoutMs,
+            fetchOptions.signal,
+          );
+        } catch (error) {
+          if (isTimeoutError(error) || isAbortError(error)) throw error;
+          throw failure("catalog_unavailable", 502, "模型目录不可用 catalog unavailable");
+        }
+      };
+      let result = await request(useEntitlement);
+      if (!result.ok && useEntitlement && result.status === 400) result = await request(false);
       if (!result.ok) throw failure("catalog_unavailable", 502, "模型目录不可用 catalog unavailable");
       if (result.json === undefined) throw failure("invalid_response", 502, "模型目录无效 invalid catalog");
       return result.json;
@@ -674,7 +711,7 @@ export const OmniGravityPlugin = async (input: MagpiePluginInput = {}, options?:
     if (inFlight) return inFlight;
     const promise = (async (): Promise<Partial<AuthRecord> | undefined> => {
       const app = runtime.oauthApp;
-      if (!app || app.approved !== true || app.internalApiPermitted !== true) {
+      if (!imported && (!app || app.approved !== true || app.internalApiPermitted !== true)) {
         throw failure("authorization_blocked", 403, "缺少云端应用授权许可 (cloud app authorization permission)");
       }
       const secret = await readSecret(auth);
@@ -688,14 +725,21 @@ export const OmniGravityPlugin = async (input: MagpiePluginInput = {}, options?:
         markInvalidated(auth);
         throw failure("sign_in_expired", 401, "登录已失效，请重新授权 sign-in expired", { signIn: "expired" });
       }
+      const clientId =
+        typeof secret.clientId === "string" && secret.clientId.length > 0 ? secret.clientId : app?.clientId;
+      const clientSecret =
+        typeof secret.clientSecret === "string" && secret.clientSecret.length > 0 ? secret.clientSecret : app?.clientSecret;
+      if (typeof clientId !== "string" || clientId.length === 0) {
+        throw failure("authorization_blocked", 403, "缺少 OAuth 客户端配置 (missing client configuration)");
+      }
       let token;
       try {
         token = await refreshOAuthToken({
           runtime,
           signal: AbortSignal.timeout(30000),
           refreshToken: secret.refreshToken,
-          clientId: app.clientId,
-          clientSecret: app.clientSecret,
+          clientId,
+          ...(typeof clientSecret === "string" && clientSecret.length > 0 ? { clientSecret } : {}),
         });
       } catch (error) {
         if (isPluginError(error) && error.signIn === "expired") {
@@ -754,6 +798,13 @@ export const OmniGravityPlugin = async (input: MagpiePluginInput = {}, options?:
     ctx?: { signal?: AbortSignal; account?: AuthRecord },
   ): Promise<AuthorizationSession> => {
     checkReady();
+    if (imported) {
+      throw failure(
+        "authorization_blocked",
+        403,
+        "导入模式不提供 OAuth 登录，请使用账号导入 magpie accounts import omnigravity <导出文件>",
+      );
+    }
     ensureAppAuthorized();
     const previous = activeSession;
     if (previous) {
@@ -804,6 +855,68 @@ export const OmniGravityPlugin = async (input: MagpiePluginInput = {}, options?:
     return session;
   };
 
+  const importFailure = (error: unknown): AuthCallbackResult => {
+    if (isPluginError(error)) {
+      return {
+        type: "failed",
+        error: error.message,
+        code: error.code,
+        ...(error.blockers ? { blockers: error.blockers } : {}),
+        ...(error.category === "cancelled" ? { cancelled: true } : {}),
+      };
+    }
+    if (error instanceof Error && (error.name === "AbortError" || /abort|cancel/i.test(error.message))) {
+      return { type: "failed", error: "导入已取消 (cancelled)", code: "cancelled", cancelled: true };
+    }
+    return { type: "failed", error: "导入失败 import failed", code: "import_failed" };
+  };
+
+  const importHook = async (
+    texts: string[],
+    ctx?: { signal?: AbortSignal },
+  ): Promise<AuthCallbackResult[]> => {
+    checkReady();
+    ensureAppAuthorized();
+    const files = (Array.isArray(texts) ? texts : []).filter(
+      (text): text is string => typeof text === "string" && text.trim().length > 0,
+    );
+    if (files.length === 0) {
+      return [{ type: "failed", error: "没有可导入的内容 empty import", code: "invalid_import" }];
+    }
+    const results: AuthCallbackResult[] = [];
+    for (const text of files.slice(0, 100)) {
+      if (ctx?.signal?.aborted) {
+        results.push({ type: "failed", error: "导入已取消 (cancelled)", code: "cancelled", cancelled: true });
+        break;
+      }
+      let entries: Record<string, unknown>[];
+      try {
+        entries = parseImportEntries(text);
+      } catch (error) {
+        results.push(importFailure(error));
+        continue;
+      }
+      for (const raw of entries) {
+        try {
+          results.push(
+            await importAuthorization({
+              runtime,
+              raw,
+              signal: ctx?.signal,
+              resolveExisting: (subject) => {
+                const known = subjectGenerations.get(subject);
+                return known ? { ...known } : undefined;
+              },
+            }),
+          );
+        } catch (error) {
+          results.push(importFailure(error));
+        }
+      }
+    }
+    return results;
+  };
+
   const modelsHook = async (
     _p: ProviderConfigEntry,
     ctx: { auth: AuthRecord; local?: boolean; refresh?: boolean; signal?: AbortSignal },
@@ -824,7 +937,12 @@ export const OmniGravityPlugin = async (input: MagpiePluginInput = {}, options?:
     await fetchCatalog(
       { id: accountId, project: projectOf(auth), authVersion },
       secret,
-      { force, signal: ctx.signal, now: runtime.now() },
+      {
+        force,
+        signal: ctx.signal,
+        now: runtime.now(),
+        tier: typeof auth.tier === "string" ? auth.tier : "",
+      },
     );
     const hostCheck = await checkHostAuthCurrent(input.client, auth);
     if (hostCheck !== "ok") {
@@ -868,7 +986,7 @@ export const OmniGravityPlugin = async (input: MagpiePluginInput = {}, options?:
     if (await checkHostAuthCurrent(input.client, auth) !== "ok") throw failure("auth_changed", 401, "账号已变更");
     const { accountId, authVersion } = noteAuth(auth);
     // 普通插件的 quota refresh 不带 asked；离线读不访问网络，仍遵守显式关闭。
-    const quotaMode = offline ? "allowed" : capabilities?.quotaQuery ?? "forbidden";
+    const quotaMode = offline || imported ? "allowed" : capabilities?.quotaQuery ?? "forbidden";
     const settingsAllow = settings.allowQuotaAutoRead !== false;
     const allowFetch = asked ? quotaMode !== "forbidden" : quotaMode === "allowed" && settingsAllow;
     if (!allowFetch) {
@@ -896,6 +1014,7 @@ export const OmniGravityPlugin = async (input: MagpiePluginInput = {}, options?:
               authorization: `Bearer ${secret.accessToken}`,
               "content-type": "application/json",
               accept: "application/json",
+              "user-agent": UPSTREAM_USER_AGENT,
             },
             body: JSON.stringify({ project: projectOf(auth) }),
           },
@@ -954,10 +1073,21 @@ export const OmniGravityPlugin = async (input: MagpiePluginInput = {}, options?:
     const createdAuth = initial;
     const scope = input.magpie?.account;
     const slot = typeof scope === "function" ? scope(PROVIDER_ID) : undefined;
+    const compat = runtime.antigravityCompat === true;
 
     const fetchFn = async (_input: string | URL | Request, init?: RequestInit): Promise<Response> => {
       checkReady();
       ensureAppAuthorized();
+      const caller = callerAgentOf(init?.headers);
+      if (allowedCallers.size > 0) {
+        if (!caller || !allowedCallers.has(caller)) {
+          return errorResponse(
+            403,
+            "caller_not_allowed",
+            "仅允许 Antigravity 客户端请求 caller not allowed (antigravity only)",
+          );
+        }
+      }
       const sessionKey = sessions.take(fetchFn, init?.headers);
       const auth = await getAuth();
       if (!auth) {
@@ -990,6 +1120,13 @@ export const OmniGravityPlugin = async (input: MagpiePluginInput = {}, options?:
         const parsed = JSON.parse(rawBody);
         if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
           return errorResponse(400, "invalid_request", "请求体无效 invalid request body");
+        }
+        // 与 OmniProxy 一致：Antigravity 客户端会带 Google 订阅适配器不接受的字段，转发前剥离。
+        if (isAntigravityCallerName(caller)) {
+          const record = parsed as Record<string, unknown>;
+          delete record.service_tier;
+          delete record.metadata;
+          delete record.store;
         }
         request = parsed as ChatCompletionRequest;
       } catch {
@@ -1062,6 +1199,7 @@ export const OmniGravityPlugin = async (input: MagpiePluginInput = {}, options?:
           signatures,
           now: runtime.now(),
           sessionKey,
+          antigravityCompat: compat,
         });
       } catch (error) {
         const pluginError = toPluginFailure(error);
@@ -1080,6 +1218,7 @@ export const OmniGravityPlugin = async (input: MagpiePluginInput = {}, options?:
               authorization: `Bearer ${secret.accessToken}`,
               "content-type": "application/json",
               accept: stream ? "text/event-stream" : "application/json",
+              "user-agent": UPSTREAM_USER_AGENT,
             },
             body: built.body,
             redirect: "manual",
@@ -1097,9 +1236,9 @@ export const OmniGravityPlugin = async (input: MagpiePluginInput = {}, options?:
         return buildUpstreamErrorResponse(upstream, runtime.now(), requestTimeoutMs, init?.signal ?? undefined);
       }
 
-      const conversationKey = signatureConversationKey(sessionKey, request.messages);
+      const conversationKey = compat ? "antigravity" : signatureConversationKey(sessionKey, request.messages);
       const onToolCalls = (calls: unknown[]): void => {
-        if (!sessionKey) return;
+        if (!compat && !sessionKey) return;
         signatures.remember(accountKey, resolved.upstreamModel, calls as ToolCallInput[], {
           conversationKey,
           now: runtime.now(),
@@ -1161,6 +1300,8 @@ export const OmniGravityPlugin = async (input: MagpiePluginInput = {}, options?:
         },
       ],
       refresh: refreshAuth,
+      import: importHook,
+      importFrom: "OmniProxy 导出的 Google 账号 JSON（含 clientId/clientSecret/tokens）",
       keepAlive: true,
       refreshLead: 5 * 60 * 1000,
       loader: loaderHook,

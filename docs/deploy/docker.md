@@ -90,3 +90,13 @@ docker run --rm --pull=never --network=none --user 65532:65532 --entrypoint /bin
 | 429、生成失败或部分输出 | 只保留脱敏错误与 Retry-After，不自动重发已接受的生成。 |
 
 停用时先停掉测试实例；在 Magpie 插件管理界面关闭对应路径的插件，保留受保护的备份，不改写其他账号或已有卷。
+
+## 6. 导入模式（真实账号）
+
+需要复用 OmniProxy 已有 Google 登录态、且不新建 OAuth 客户端时，可显式使用 `OMNIGRAVITY_MODE=imported`。该模式会访问真实 Google 端点，复用 OmniProxy 凭据内的 `clientId/clientSecret` 进行续期，需自行确认账号授权与 Google 条款风险；隔离模拟流程保持不变。
+
+1. 在 Windows 当前用户下运行 `bun scripts/export-omniproxy.ts`，默认导出最近更新的 1 个已认证 Google 订阅账号；`--account <email|id>` 指定账号，`--out <file>` 指定输出路径。脚本通过 DPAPI 解封 OmniProxy 的 credential 文件，只打印脱敏摘要。
+2. 以 `OMNIGRAVITY_MODE=imported`、`OMNIGRAVITY_KEY_FILE=/run/og/key`（或 `OMNIGRAVITY_OFFLINE_KEY_FILE`）启动容器，其余密钥卷、只读挂载和 Bun 运行时准备与第 2 节相同。
+3. 将导出 JSON 复制进容器并执行 `/magpie accounts import omnigravity /tmp/og-import.json --yes`，随后重启容器，使网关加载新账号的模型端点。导入后删除导出文件；凭据在 `/config/magpie/plugin-auth.json` 中以封套密文保存。
+4. 该模式不提供 OAuth 授权码登录；登录态来自导入的凭据，过期时插件使用凭据内的客户端配置自动续期。不要与 OmniProxy 同时刷新同一账号，除非确认刷新令牌可重复使用。
+5. 可设置 `OMNIGRAVITY_ALLOWED_CALLERS=antigravity`，让插件只接受 Magpie 标记为 Antigravity 的调用方（桌面端、agy CLI，兼容 `agy` 标记）；其他客户端或未标记请求返回 `403 caller_not_allowed`。该识别基于 User-Agent 或网关密钥名，可被伪造，不能替代网关密钥和网络隔离。

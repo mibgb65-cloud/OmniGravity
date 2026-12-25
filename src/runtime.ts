@@ -45,6 +45,7 @@ export interface RuntimeDeps {
   logger?: Logger;
   host?: HostCapabilities;
   docker?: DockerAdapter;
+  antigravityCompat?: boolean;
 }
 
 export interface ResolvedRuntime {
@@ -61,6 +62,7 @@ export interface ResolvedRuntime {
   logger: Logger;
   host?: HostCapabilities;
   docker?: DockerAdapter;
+  antigravityCompat: boolean;
 }
 
 const noopLogger: Logger = {
@@ -125,5 +127,6 @@ export function resolveRuntime(overrides: RuntimeDeps = {}): ResolvedRuntime {
     logger: overrides.logger ?? noopLogger,
     host: overrides.host,
     docker: overrides.docker,
+    antigravityCompat: overrides.antigravityCompat === true,
   };
 }

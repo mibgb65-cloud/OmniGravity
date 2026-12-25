@@ -5,6 +5,38 @@ export const PROVIDER_ID = "omnigravity";
 export const PROVIDER_NAME = "OmniGravity";
 export const PROVIDER_NPM = "@ai-sdk/openai-compatible";
 export const PROVIDER_API = "https://omnigravity.invalid/v1";
+// 官方 Antigravity 协议按 User-Agent 识别客户端；缺失时真实接口返回 403 或不返回项目。
+export const UPSTREAM_USER_AGENT = "antigravity/hub/2.23.0 linux/amd64 OmniGravity";
+
+// 入站调用方白名单。值为空表示不限制；antigravity/agy 等 Antigravity 家族名称会展开为全部别名。
+export const ANTIGRAVITY_CALLER_ALIASES = [
+  "antigravity",
+  "agy",
+  "antigravity-cli",
+  "antigravity-app",
+  "agy-app",
+  "antigravity-client",
+] as const;
+
+export function isAntigravityCallerName(value: string): boolean {
+  const normalized = value.trim().toLowerCase();
+  return (ANTIGRAVITY_CALLER_ALIASES as readonly string[]).includes(normalized);
+}
+
+export function parseAllowedCallers(raw: string | undefined): Set<string> {
+  const allowed = new Set<string>();
+  if (!raw) return allowed;
+  for (const item of raw.split(/[,\s]+/)) {
+    const value = item.trim().toLowerCase();
+    if (!value) continue;
+    if (isAntigravityCallerName(value)) {
+      for (const alias of ANTIGRAVITY_CALLER_ALIASES) allowed.add(alias);
+      continue;
+    }
+    allowed.add(value);
+  }
+  return allowed;
+}
 
 export const FIXED_ENDPOINTS = {
   auth: "https://accounts.google.com/o/oauth2/v2/auth",

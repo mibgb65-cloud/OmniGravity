@@ -339,6 +339,11 @@ export interface PluginHooks {
     usage?: (getAuth: () => Promise<AuthRecord>, info?: unknown, options?: UsageOptions) => Promise<UsageResult>;
     options?: unknown[];
     cli?: unknown;
+    import?: (
+      texts: string[],
+      ctx?: { signal?: AbortSignal },
+    ) => Promise<AuthCallbackResult[] | AuthCallbackResult>;
+    importFrom?: string;
   };
   provider?: {
     id: string;
