@@ -2,7 +2,7 @@
 
 ## Status
 
-Planned
+In Progress
 
 ## Created
 
@@ -108,12 +108,33 @@ Planned
 
 ## Implementation Result
 
-待测试与实现阶段填写。
+### 测试阶段（已完成）
+
+- 已按规格 v2 在独立仓库 `E:\go\new\wails3-v\OmniGravity` 建立 86 项独立测试，标题均以规格编号开头，分布如下：
+  - `tests/h-host-contract.test.ts`：H01–H06
+  - `tests/a-auth-credentials.test.ts`：A01–A16
+  - `tests/m-models.test.ts`：M01–M15
+  - `tests/q-quota.test.ts`：Q01–Q11
+  - `tests/r-routing.test.ts`：R01–R15
+  - `tests/p-inference.test.ts`：P01–P15
+  - `tests/d-delivery.test.ts`：D01–D08
+- 已建立模拟 Magpie 宿主、模拟上游（默认拒绝非受信来源）、受保护凭据库替身、固定时钟 `T = 2026-12-25T00:00:00Z`、SSE/字节切分辅助与测试清单 `tests/manifest.ts`。
+- 已添加最小源码桩与类型契约（`src/`）：`config` 桩不注册 Provider，钩子与纯函数调用即抛出 `NOT_IMPLEMENTED: ...` 或返回空占位，确保测试可加载且失败原因指向行为缺失。
+- 测试标题、断言与模拟契约已固化，后续实现阶段不得为让测试通过而弱化验收语义。
+- 实现阶段尚未开始；OAuth 独立应用许可、真实直连与 Docker 引擎冒烟仍按规格保持阻塞。
 
 ## Verification
 
-待运行测试、类型检查与质量门后填写。
+### 测试阶段（2026-12-25）
+
+- `npx tsc --noEmit`：通过（无类型错误）。
+- `bun test`（Bun 1.5.0）：86 项测试运行完成，2 项通过、84 项失败。
+  - 通过：D01（Task Record 为首个文件、UTF-8 无 BOM、含分析与计划）、D02（86 项用例清单覆盖、外部网络默认拒绝、质量门配置）。
+  - 失败：84 项均因目标行为尚未实现（`NOT_IMPLEMENTED: ...`、`config` 桩未注册 Provider、`oauth authorize` 桩未实现导致断言失败），未出现导入错误、语法错误或依赖缺失。
+  - 失败分布与预期一致：调度器 13、账号模型解析 9、loader/认证 9、生成响应 4、请求构造 4、额度解析/分组/预筛、目录解析、Docker 模块等均为行为缺失。
+- 环境记录：本机 Docker CLI 29.2.1 可用但引擎未运行；无真实账号、无生产卷、无外网 Google 请求；真实 OAuth 应用与内部 API 许可未确认，相关能力保持阻塞。
 
 ## Git
 
-待提交后填写提交哈希。
+- 首个项目文件提交：`9ad9e54`（仅 Task Record，Status: Planned）。
+- 测试阶段提交：待提交后填写。

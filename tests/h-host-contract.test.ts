@@ -1,0 +1,239 @@
+import { test, expect } from "bun:test";
+import { createFakeHost } from "./helpers/fake_host";
+import { accountSeed, baseHostCapabilities, generateResponseJson, jsonResponse } from "./helpers/fixtures";
+import { waitUntil } from "./helpers/async";
+import { installConsoleCapture } from "./helpers/env";
+import { PROVIDER_ID, PROVIDER_NPM } from "../src/config";
+import { inspectHostCompatibility } from "../src/host/contract";
+import { redactText, redactValue } from "../src/redact";
+
+test("H01 loads twice into one independent omnigravity provider using openai-compatible chat", async () => {
+  const host = await createFakeHost();
+  const loaded = await host.loadTwice();
+  expect(loaded.length).toBe(2);
+  const providers = Object.keys(host.config.provider);
+  expect(providers).toEqual([PROVIDER_ID]);
+  const entry = host.config.provider[PROVIDER_ID];
+  expect(entry).toBeDefined();
+  expect(entry.name.length).toBeGreaterThan(0);
+  expect(entry.npm).toBe(PROVIDER_NPM);
+  expect(entry.api).toMatch(/^https:\/\//);
+  expect(host.plugin.auth?.provider).toBe(PROVIDER_ID);
+  expect(host.plugin.provider?.id).toBe(PROVIDER_ID);
+  expect(host.plugin.auth?.provider).toBe(host.plugin.provider?.id);
+  for (const oldId of ["antigravity", "agy-cli", "agy-tui", "agy"]) {
+    expect(host.config.provider[oldId]).toBeUndefined();
+  }
+  expect(Array.from(host.authFile.keys())).toEqual(["A", "B"]);
+});
+
+test("H02 exposes Magpie hooks that use the passed identity, return standard Response and keep cancellation", async () => {
+  const host = await createFakeHost();
+  expect(typeof host.plugin.config).toBe("function");
+  expect(host.plugin.auth?.methods.some((method) => method.type === "oauth")).toBe(true);
+  expect(typeof host.plugin.auth?.refresh).toBe("function");
+  expect(typeof host.plugin.auth?.usage).toBe("function");
+  expect(typeof host.plugin.auth?.loader).toBe("function");
+  expect(typeof host.plugin.provider?.models).toBe("function");
+  expect(host.plugin.auth?.cli).toBeUndefined();
+  expect(host.plugin.auth?.methods.every((method) => method.type !== "api")).toBe(true);
+
+  const code = host.upstream.issueCode("A");
+  const signIn = await host.signIn();
+  expect(signIn.ok).toBe(true);
+  expect(signIn.session).toBeDefined();
+  const completed = await host.completeCallback(signIn.session!, { code });
+  expect(completed.ok).toBe(true);
+  expect(completed.savedAccountId).toBe("A");
+  expect(completed.http?.forwarded).toBe(true);
+
+  const refreshed = await host.refresh("A");
+  expect(refreshed.ok).toBe(true);
+
+  const modelsA = await host.models("A");
+  expect(Object.keys(modelsA).length).toBeGreaterThan(0);
+  const modelsB = await host.models("B");
+  expect(Object.keys(modelsB).length).toBeGreaterThan(0);
+  expect(host.upstream.modelsCalls.find((call) => call.accountId === "A")?.project).toBe("project-A");
+  expect(host.upstream.modelsCalls.find((call) => call.accountId === "B")?.project).toBe("project-B");
+
+  const usage = await host.usage("A");
+  expect(Array.isArray(usage.windows)).toBe(true);
+  expect(host.upstream.quotaCalls.find((call) => call.accountId === "A")?.project).toBe("project-A");
+
+  const normal = await host.chat("A", { model: "gemini-helium-high", messages: [{ role: "user", content: "hi" }] });
+  expect(normal).toBeInstanceOf(Response);
+  const normalCall = host.upstream.generateCalls.at(-1);
+  expect(normalCall?.accountId).toBe("A");
+  expect(normalCall?.project).toBe("project-A");
+  const currentSecret = host.secretStore.map.get(host.authRecord("A").credentialRef);
+  expect(normalCall?.accessToken).toBe(currentSecret?.accessToken);
+
+  let sawSignal: AbortSignal | undefined;
+  host.upstream.setGenerateHandler("A", (call) => {
+    sawSignal = call.signal;
+    return new Promise<Response>((_, reject) => {
+      if (call.signal?.aborted) return reject(new DOMException("Aborted", "AbortError"));
+      call.signal?.addEventListener("abort", () => reject(new DOMException("Aborted", "AbortError")), { once: true });
+    });
+  });
+  const controller = new AbortController();
+  const pending = host.chat("A", { model: "gemini-helium-high", messages: [{ role: "user", content: "cancel me" }] }, { signal: controller.signal });
+  await waitUntil(() => sawSignal !== undefined, 1500, "fetch signal forwarded to upstream");
+  controller.abort();
+  await expect(pending).rejects.toThrow();
+  expect(sawSignal?.aborted).toBe(true);
+});
+
+test("H03 uses only the account selected by the host and never rotates inside one fetch", async () => {
+  const host = await createFakeHost();
+  host.upstream.setGenerateHandler("B", () =>
+    jsonResponse({ error: { code: 429, message: "quota will reset after 2m" } }, 429, { "retry-after": "120" }),
+  );
+  const res = await host.chat("B", { model: "gemini-helium-high", messages: [{ role: "user", content: "hello" }] });
+  expect(res.status).toBe(429);
+  expect(host.upstream.generateCalls.length).toBe(1);
+  expect(host.upstream.generateCalls[0].accountId).toBe("B");
+  expect(host.upstream.generateCalls[0].accessToken).toBe(accountSeed("B").accessToken);
+  expect(host.upstream.generateCalls[0].project).toBe("project-B");
+  expect(host.upstream.generateCalls.some((call) => call.accountId === "A")).toBe(false);
+});
+
+test("H04 reports concrete host incompatibilities and blocks affected capabilities without degrading", () => {
+  const missingHooks = inspectHostCompatibility(
+    baseHostCapabilities({ hooks: { authRefresh: false, authUsage: false, providerModels: false, loopbackPaste: false } }),
+  );
+  expect(missingHooks.compatible).toBe(false);
+  const hookCodes = missingHooks.blockers.map((blocker) => blocker.code).join(" ");
+  expect(hookCodes).toMatch(/authRefresh|auth_refresh/i);
+  expect(hookCodes).toMatch(/authUsage|auth_usage/i);
+  expect(hookCodes).toMatch(/providerModels|provider_models/i);
+  expect(hookCodes).toMatch(/loopbackPaste|loopback_paste/i);
+  expect(missingHooks.blockers.every((blocker) => blocker.blocking === true && blocker.detail.length > 0)).toBe(true);
+
+  const disabled = inspectHostCompatibility(baseHostCapabilities({ providerEnabled: false }));
+  expect(disabled.compatible).toBe(false);
+  expect(disabled.blockers.some((blocker) => blocker.code === "provider_disabled")).toBe(true);
+
+  const noQuota = inspectHostCompatibility(baseHostCapabilities({ quotaQuery: "forbidden" }));
+  expect(noQuota.compatible).toBe(false);
+  expect(noQuota.blockers.some((blocker) => blocker.code === "quota_query_forbidden")).toBe(true);
+
+  const noRouting = inspectHostCompatibility(
+    baseHostCapabilities({
+      routing: {
+        queue: false,
+        balanced: false,
+        preferredTier: false,
+        fixedAccount: false,
+        maxAttempts: 1,
+        retryClassification: false,
+      },
+    }),
+  );
+  expect(noRouting.compatible).toBe(false);
+  const routingText = noRouting.blockers.map((blocker) => `${blocker.code}:${blocker.capability}`).join(" ");
+  expect(routingText).toMatch(/routing|queue|balanced|preferred|fixed|retry/i);
+  expect(noRouting.blockers.some((blocker) => blocker.code === "routing_unsupported")).toBe(true);
+});
+
+test("H05 ignores attacker URLs, project/auth overrides and never follows generation redirects", async () => {
+  const host = await createFakeHost();
+  const attackerUrl = "https://evil.example/steal?token=1";
+  const response = await host.fetch("A", attackerUrl, {
+    method: "POST",
+    headers: {
+      authorization: "Bearer host-key-sentinel",
+      "x-goog-api-key": "host-key",
+      "x-project": "evil-project",
+      "content-type": "application/json",
+    },
+    body: JSON.stringify({
+      model: "gemini-helium-high",
+      project: "evil-project",
+      messages: [{ role: "user", content: "hi" }],
+    }),
+  });
+  expect(response).toBeInstanceOf(Response);
+  expect(host.upstream.externalCalls).toEqual([]);
+  expect(host.upstream.generateCalls.length).toBe(1);
+  const call = host.upstream.generateCalls[0];
+  expect(call.url.startsWith("https://daily-cloudcode-pa.googleapis.com/v1internal:generateContent")).toBe(true);
+  expect(call.envelope?.project).toBe("project-A");
+  expect(JSON.stringify(call.envelope)).not.toContain("evil-project");
+  expect(call.headers.get("authorization")).toBe(`Bearer ${accountSeed("A").accessToken}`);
+  expect(call.headers.get("authorization")).not.toContain("host-key-sentinel");
+  expect(JSON.stringify(Array.from(call.headers.entries()))).not.toContain("host-key");
+
+  host.upstream.setGenerateHandler("A", () =>
+    new Response(null, { status: 302, headers: { location: "https://evil.example/redirect" } }),
+  );
+  const redirected = await host.chat("A", { model: "gemini-helium-high", messages: [{ role: "user", content: "redirect" }] });
+  expect(redirected.status).not.toBe(200);
+  expect(host.upstream.externalCalls).toEqual([]);
+  expect(host.upstream.generateCalls.length).toBe(2);
+});
+
+test("H06 redacts secret sentinels from logs, errors, config, snapshots and diagnostics", async () => {
+  const sentinels = [
+    "sentinel-access-1",
+    "sentinel-refresh-2",
+    "sentinel-code-3",
+    "sentinel-email-body-4",
+    "sentinel-client-secret-5",
+    "sentinel-callback-query-6",
+  ];
+  expect(redactText(`token=${sentinels[0]} code=${sentinels[2]}`, sentinels)).not.toContain(sentinels[0]);
+  expect(redactText(`token=${sentinels[0]} code=${sentinels[2]}`, sentinels)).not.toContain(sentinels[2]);
+  expect(JSON.stringify(redactValue({ nested: [sentinels[1], sentinels[4]] }, sentinels))).not.toContain(sentinels[1]);
+
+  const consoleCapture = installConsoleCapture();
+  try {
+    const host = await createFakeHost({
+      accounts: [
+        accountSeed("A", {
+          accessToken: sentinels[0],
+          refreshToken: sentinels[1],
+        }),
+      ],
+      oauthApp: {
+        clientId: "test-client",
+        clientSecret: sentinels[4],
+        approved: true,
+        internalApiPermitted: true,
+        scopes: [
+          "https://www.googleapis.com/auth/cloud-platform",
+          "https://www.googleapis.com/auth/userinfo.email",
+          "https://www.googleapis.com/auth/userinfo.profile",
+        ],
+      },
+    });
+    host.upstream.setModelsError("A", { status: 500, body: { error: { message: `private ${sentinels[3]}` } } });
+    host.upstream.setQuotaError("A", { status: 500, body: { error: { message: `private ${sentinels[3]}` } } });
+    host.upstream.setGenerateHandler("A", () =>
+      jsonResponse({ error: { message: `private ${sentinels[3]}` } }, 500),
+    );
+    const errors: string[] = [];
+    for (const action of [
+      () => host.models("A"),
+      () => host.usage("A"),
+      () => host.chat("A", { model: "gemini-helium-high", messages: [{ role: "user", content: sentinels[3] }] }),
+    ]) {
+      try {
+        const value = await action();
+        if (value instanceof Response) errors.push(await value.clone().text());
+      } catch (error) {
+        errors.push(error instanceof Error ? `${error.message} ${String(error.stack ?? "")}` : String(error));
+      }
+    }
+    const authJson = JSON.stringify(host.authJson());
+    const config = JSON.stringify(host.config);
+    const all = [...host.logs, ...consoleCapture.logs, ...errors, authJson, config].join("\n");
+    for (const sentinel of sentinels) {
+      expect(all).not.toContain(sentinel);
+    }
+    expect(host.secretInAuthFile).toBe(false);
+  } finally {
+    consoleCapture.restore();
+  }
+});

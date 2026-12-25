@@ -1,0 +1,707 @@
+import { OmniGravityPlugin } from "../../src/index";
+import type { MagpiePluginInput } from "../../src/index";
+import { FIXED_ENDPOINTS, PROVIDER_API, PROVIDER_ID, PROVIDER_NAME, PROVIDER_NPM } from "../../src/config";
+import type { PluginSettings } from "../../src/config";
+import { REQUIRED_SCOPES } from "../../src/auth/permissions";
+import { PluginError, failure, isPluginError } from "../../src/errors";
+import type {
+  AuthCallbackResult,
+  AuthRecord,
+  HostCapabilities,
+  ModelEntry,
+  OAuthAppConfig,
+  PluginHooks,
+  ProviderConfig,
+  ProviderConfigEntry,
+  UsageOptions,
+  UsageResult,
+} from "../../src/types";
+import type { Logger, RuntimeDeps } from "../../src/runtime";
+import { FakeClock, T } from "./clock";
+import { FakeSecretStore } from "./fake_secret_store";
+import { FakeUpstream } from "./fake_upstream";
+import { accountSeed, baseHostCapabilities, defaultAccounts } from "./fixtures";
+import type { AccountSeed } from "./fixtures";
+import { httpGet } from "./http";
+import { withTimeout } from "./async";
+
+export const TEST_OAUTH_APP: OAuthAppConfig = {
+  clientId: "test-client-id",
+  clientSecret: "test-client-secret",
+  approved: true,
+  internalApiPermitted: true,
+  scopes: [...REQUIRED_SCOPES],
+};
+
+export interface FakeHostOptions {
+  clock?: FakeClock;
+  upstream?: FakeUpstream;
+  secretStore?: FakeSecretStore;
+  oauthApp?: OAuthAppConfig | null;
+  settings?: PluginSettings;
+  hostCapabilities?: HostCapabilities;
+  runtime?: RuntimeDeps;
+  accounts?: AccountSeed[];
+  loadTwice?: boolean;
+  authWriteRefused?: boolean;
+}
+
+export interface HostAccountState {
+  id: string;
+  subject: string;
+  enabled: boolean;
+  authState: "authenticated" | "expired" | "revoked" | "removed";
+  removed: boolean;
+}
+
+export interface SignInSession {
+  id: string;
+  url: string;
+  instructions: string;
+  method: "auto" | "code";
+  redirectUri: string;
+  state: string;
+  codeChallenge?: string;
+  codeChallengeMethod?: string;
+  scopes: string[];
+  controller: AbortController;
+  callback: (code?: string, options?: { signal?: AbortSignal }) => Promise<AuthCallbackResult>;
+  cancel?: (reason?: string) => Promise<void> | void;
+  finished: boolean;
+  cancelled: boolean;
+  result?: AuthCallbackResult;
+  savedAccountId?: string;
+}
+
+export interface SignInOutcome {
+  ok: boolean;
+  error?: string;
+  code?: string;
+  blockers?: string[];
+  session?: SignInSession;
+  result?: AuthCallbackResult;
+  savedAccountId?: string;
+}
+
+export interface CallbackHttpResult {
+  forwarded: boolean;
+  status: number;
+  body: string;
+  target?: string;
+  error?: string;
+}
+
+export interface CallbackOutcome extends SignInOutcome {
+  http?: CallbackHttpResult;
+}
+
+export class FakeMagpieHost {
+  readonly clock: FakeClock;
+  readonly upstream: FakeUpstream;
+  readonly secretStore: FakeSecretStore;
+  readonly config: ProviderConfig = { provider: {} };
+  readonly authFile = new Map<string, AuthRecord>();
+  readonly accounts = new Map<string, HostAccountState>();
+  readonly logs: string[] = [];
+  readonly pluginInput: MagpiePluginInput;
+  readonly plugins: PluginHooks[] = [];
+  plugin!: PluginHooks;
+  readonly hostCapabilities: HostCapabilities;
+  secretInAuthFile = false;
+  authFileWrites = 0;
+  pendingAuthWrites: Array<{ path: { id: string }; body: Record<string, unknown> }> = [];
+  private authWriteRefused: boolean;
+  private activeAccountId?: string;
+  private readonly client: NonNullable<MagpiePluginInput["client"]>;
+  private readonly logger: Logger;
+  private readonly renewals = new Map<string, Promise<AuthRecord>>();
+  private readonly renewBackoff = new Map<string, { failures: number; until: number }>();
+  private readonly removedAccounts = new Set<string>();
+  private sessionCounter = 0;
+
+  static async create(options: FakeHostOptions = {}): Promise<FakeMagpieHost> {
+    const host = new FakeMagpieHost(options);
+    await host.initialize(options);
+    return host;
+  }
+
+  private constructor(options: FakeHostOptions) {
+    this.clock = options.clock ?? new FakeClock(T);
+    const seeds = options.accounts ?? defaultAccounts();
+    this.upstream = options.upstream ?? new FakeUpstream(seeds);
+    for (const seed of seeds) this.upstream.registerAccount(seed);
+    this.secretStore = options.secretStore ?? new FakeSecretStore();
+    this.hostCapabilities = options.hostCapabilities ?? baseHostCapabilities();
+    this.authWriteRefused = options.authWriteRefused ?? false;
+    this.logger = {
+      debug: (...args: unknown[]) => this.logs.push(`DEBUG ${args.map(String).join(" ")}`),
+      info: (...args: unknown[]) => this.logs.push(`INFO ${args.map(String).join(" ")}`),
+      warn: (...args: unknown[]) => this.logs.push(`WARN ${args.map(String).join(" ")}`),
+      error: (...args: unknown[]) => this.logs.push(`ERROR ${args.map(String).join(" ")}`),
+    };
+    this.client = this.makeClient();
+    const runtime: RuntimeDeps = {
+      now: this.clock.now,
+      transport: this.upstream.transport,
+      secretStore: this.secretStore,
+      oauthApp: options.oauthApp === undefined ? TEST_OAUTH_APP : options.oauthApp,
+      settings: options.settings ?? {},
+      endpoints: FIXED_ENDPOINTS,
+      logger: this.logger,
+      host: this.hostCapabilities,
+      ...(options.runtime ?? {}),
+    };
+    this.pluginInput = {
+      client: this.client,
+      magpie: {
+        option: () => false,
+        options: () => ({}),
+        account: () => PROVIDER_ID,
+        cardActions: true,
+        askedOnlySearches: true,
+        chatSearches: true,
+        searchCards: true,
+      },
+      runtime,
+    };
+  }
+
+  private async initialize(options: FakeHostOptions): Promise<void> {
+    const seeds = options.accounts ?? Array.from(this.upstream.accounts.values());
+    for (const seed of seeds) {
+      this.seedAccount(seed);
+    }
+    this.plugin = await OmniGravityPlugin(this.pluginInput);
+    this.plugins.push(this.plugin);
+    await this.plugin.config?.(this.config);
+    if (options.loadTwice) {
+      await this.loadTwice();
+    }
+  }
+
+  private seedAccount(seed: AccountSeed): void {
+    const auth: AuthRecord = {
+      type: "oauth",
+      credentialRef: seed.credentialRef,
+      expires: seed.expires,
+      subject: seed.subject,
+      accountId: seed.id,
+      email: seed.email,
+      project: seed.project,
+      plan: seed.plan,
+      tier: seed.tier,
+      authVersion: seed.authVersion,
+      scopes: [...seed.scopes],
+    };
+    this.authFile.set(seed.id, auth);
+    this.accounts.set(seed.id, {
+      id: seed.id,
+      subject: seed.subject,
+      enabled: true,
+      authState: "authenticated",
+      removed: false,
+    });
+    this.secretStore.seed(seed.credentialRef, {
+      accessToken: seed.accessToken,
+      refreshToken: seed.refreshToken,
+      expiresAt: seed.expires,
+    });
+  }
+
+  private noteSecretFields(body: unknown): void {
+    if (!body || typeof body !== "object") return;
+    const record = body as Record<string, unknown>;
+    for (const key of ["access", "accessToken", "refresh", "refreshToken", "clientSecret"]) {
+      if (typeof record[key] === "string" && record[key].length > 0) {
+        this.secretInAuthFile = true;
+      }
+    }
+  }
+
+  private makeClient(): NonNullable<MagpiePluginInput["client"]> {
+    return {
+      auth: {
+        set: async ({ path: _path, body }) => {
+          if (this.authWriteRefused) throw new Error("auth store write refused");
+          const accountId = this.activeAccountId;
+          if (!accountId) {
+            this.pendingAuthWrites.push({ path: _path, body });
+            return { ok: true };
+          }
+          const current = this.authFile.get(accountId);
+          if (!current) throw new Error(`account ${accountId} was removed`);
+          this.noteSecretFields(body);
+          const merged = { ...current, ...body, type: "oauth" } as AuthRecord;
+          this.authFile.set(accountId, merged);
+          this.authFileWrites += 1;
+          return structuredClone(merged);
+        },
+        get: async ({ path: _path }) => {
+          const accountId = this.activeAccountId;
+          if (!accountId) return undefined;
+          const auth = this.authFile.get(accountId);
+          return auth ? structuredClone(auth) : undefined;
+        },
+      },
+    };
+  }
+
+  async loadTwice(): Promise<PluginHooks[]> {
+    const second = await OmniGravityPlugin(this.pluginInput);
+    this.plugins.push(second);
+    await second.config?.(this.config);
+    return [this.plugin, second];
+  }
+
+  providerEntry(): ProviderConfigEntry {
+    return (
+      this.config.provider[PROVIDER_ID] ?? {
+        name: PROVIDER_NAME,
+        npm: PROVIDER_NPM,
+        api: PROVIDER_API,
+        models: {},
+      }
+    );
+  }
+
+  authRecord(accountId: string): AuthRecord {
+    const auth = this.authFile.get(accountId);
+    if (!auth) throw failure("account_removed", 404, `account ${accountId} not signed in`);
+    return structuredClone(auth);
+  }
+
+  authJson(): Record<string, AuthRecord> {
+    return Object.fromEntries(Array.from(this.authFile.entries()).map(([key, value]) => [key, structuredClone(value)]));
+  }
+
+  private async runInAccount<T>(accountId: string, fn: () => Promise<T> | T): Promise<T> {
+    const previous = this.activeAccountId;
+    this.activeAccountId = accountId;
+    try {
+      return await fn();
+    } finally {
+      this.activeAccountId = previous;
+    }
+  }
+
+  private oauthMethod(): Record<string, unknown> {
+    const methods = this.plugin.auth?.methods ?? [];
+    const method = methods.find((candidate) => candidate.type === "oauth");
+    if (!method) throw new Error("plugin exposes no oauth auth method");
+    return method;
+  }
+
+  async signIn(options: { inputs?: Record<string, unknown>; account?: string; signal?: AbortSignal } = {}): Promise<SignInOutcome> {
+    let method: Record<string, unknown>;
+    try {
+      method = this.oauthMethod();
+    } catch (error) {
+      return { ok: false, error: error instanceof Error ? error.message : String(error) };
+    }
+    const controller = new AbortController();
+    if (options.signal) {
+      if (options.signal.aborted) controller.abort();
+      else options.signal.addEventListener("abort", () => controller.abort(), { once: true });
+    }
+    let raw: Record<string, unknown>;
+    try {
+      const authorize = method.authorize;
+      if (typeof authorize !== "function") return { ok: false, error: "oauth method has no authorize function" };
+      raw = (await authorize(options.inputs ?? {}, {
+        signal: controller.signal,
+        account: options.account ? this.authFile.get(options.account) : undefined,
+      })) as Record<string, unknown>;
+    } catch (error) {
+      return this.errorOutcome(error);
+    }
+    if (!raw || typeof raw !== "object") return { ok: false, error: "authorize returned no result" };
+    if (raw.type === "failed") {
+      return {
+        ok: false,
+        error: typeof raw.error === "string" ? raw.error : "sign-in failed",
+        code: typeof raw.code === "string" ? raw.code : undefined,
+        blockers: Array.isArray(raw.blockers) ? raw.blockers.map(String) : undefined,
+        result: raw as unknown as AuthCallbackResult,
+      };
+    }
+    const urlString = typeof raw.url === "string" ? raw.url : "";
+    if (!urlString) return { ok: false, error: "authorize returned no url" };
+    if (typeof raw.callback !== "function") return { ok: false, error: "authorize returned no callback" };
+    let parsed: URL;
+    try {
+      parsed = new URL(urlString);
+    } catch {
+      return { ok: false, error: "authorize returned an invalid url" };
+    }
+    const redirectUri = parsed.searchParams.get("redirect_uri") ?? "";
+    const state = parsed.searchParams.get("state") ?? "";
+    const session: SignInSession = {
+      id: `session-${++this.sessionCounter}`,
+      url: urlString,
+      instructions: typeof raw.instructions === "string" ? raw.instructions : "",
+      method: raw.method === "code" ? "code" : "auto",
+      redirectUri,
+      state,
+      codeChallenge: parsed.searchParams.get("code_challenge") ?? undefined,
+      codeChallengeMethod: parsed.searchParams.get("code_challenge_method") ?? undefined,
+      scopes: (parsed.searchParams.get("scope") ?? "").split(/\s+/).filter(Boolean),
+      controller,
+      callback: raw.callback as SignInSession["callback"],
+      cancel: typeof raw.cancel === "function" ? (raw.cancel as SignInSession["cancel"]) : undefined,
+      finished: false,
+      cancelled: false,
+    };
+    return { ok: true, session };
+  }
+
+  private errorOutcome(error: unknown): SignInOutcome {
+    if (isPluginError(error)) {
+      return { ok: false, error: error.message, code: error.code, blockers: error.blockers };
+    }
+    return { ok: false, error: error instanceof Error ? error.message : String(error) };
+  }
+
+  private saveSignInResult(result: AuthCallbackResult): string | undefined {
+    if (result.type !== "success") return undefined;
+    if (this.authWriteRefused) throw new Error("auth store write refused");
+    this.noteSecretFields(result);
+    let accountId: string | undefined;
+    if (result.accountId && this.authFile.has(result.accountId)) accountId = result.accountId;
+    if (!accountId) {
+      for (const [key, auth] of this.authFile.entries()) {
+        if (auth.subject === result.subject) {
+          accountId = key;
+          break;
+        }
+      }
+    }
+    accountId = accountId ?? result.accountId ?? result.subject;
+    const auth: AuthRecord = {
+      type: "oauth",
+      credentialRef: result.credentialRef,
+      expires: result.expires,
+      subject: result.subject,
+      accountId,
+      email: result.email,
+      project: result.project,
+      plan: result.plan,
+      tier: result.tier,
+      authVersion: result.authVersion,
+      scopes: result.scopes ? [...result.scopes] : undefined,
+    };
+    this.authFile.set(accountId, auth);
+    this.authFileWrites += 1;
+    this.accounts.set(accountId, {
+      id: accountId,
+      subject: result.subject,
+      enabled: true,
+      authState: "authenticated",
+      removed: false,
+    });
+    this.removedAccounts.delete(accountId);
+    return accountId;
+  }
+
+  async finishSession(session: SignInSession, code?: string): Promise<SignInOutcome> {
+    if (session.finished) {
+      const result = session.result;
+      return {
+        ok: result?.type === "success",
+        result,
+        savedAccountId: session.savedAccountId,
+        error: result?.type === "failed" ? result.error : undefined,
+        code: result?.type === "failed" ? result.code : undefined,
+        blockers: result?.type === "failed" ? result.blockers : undefined,
+      };
+    }
+    let result: AuthCallbackResult;
+    try {
+      result = await withTimeout(session.callback(code, { signal: session.controller.signal }), 2000, "oauth callback");
+    } catch (error) {
+      result = {
+        type: "failed",
+        error: error instanceof Error ? error.message : String(error),
+        cancelled: session.cancelled,
+      };
+    }
+    session.result = result;
+    session.finished = true;
+    if (result.type === "success") {
+      try {
+        session.savedAccountId = this.saveSignInResult(result);
+      } catch (error) {
+        const failed: AuthCallbackResult = { type: "failed", error: error instanceof Error ? error.message : String(error) };
+        session.result = failed;
+        return { ok: false, error: failed.error, result: failed };
+      }
+      return { ok: true, result, savedAccountId: session.savedAccountId };
+    }
+    return { ok: false, error: result.error, code: result.code, blockers: result.blockers, result };
+  }
+
+  async rawCallbackGet(session: SignInSession, rawUrl: string): Promise<CallbackHttpResult> {
+    let url: URL;
+    try {
+      url = new URL(rawUrl.trim());
+    } catch {
+      return { forwarded: false, status: 0, body: "", error: "invalid callback address" };
+    }
+    if (url.protocol !== "http:") {
+      return { forwarded: false, status: 0, body: "", error: "callback must be http on loopback" };
+    }
+    const hostname = url.hostname.replace(/^\[|\]$/g, "");
+    const loopback = hostname === "127.0.0.1" || hostname === "localhost" || hostname === "::1";
+    if (!loopback) {
+      return { forwarded: false, status: 0, body: "", error: "callback must be loopback" };
+    }
+    let redirect: URL;
+    try {
+      redirect = new URL(session.redirectUri);
+    } catch {
+      return { forwarded: false, status: 0, body: "", error: "session has no redirect uri" };
+    }
+    const expectedPort = redirect.port || (redirect.protocol === "https:" ? "443" : "80");
+    const givenPort = url.port || "80";
+    if (givenPort !== expectedPort) {
+      return { forwarded: false, status: 0, body: "", error: "callback port does not match this sign-in" };
+    }
+    const target = `http://127.0.0.1:${expectedPort}${url.pathname}${url.search}`;
+    try {
+      const response = await httpGet(target, { timeoutMs: 1500 });
+      return { forwarded: true, status: response.status, body: response.body, target };
+    } catch (error) {
+      return {
+        forwarded: true,
+        status: 0,
+        body: "",
+        target,
+        error: error instanceof Error ? error.message : String(error),
+      };
+    }
+  }
+
+  async completeCallback(
+    session: SignInSession,
+    options: { code: string; state?: string },
+  ): Promise<CallbackOutcome> {
+    let redirect: URL;
+    try {
+      redirect = new URL(session.redirectUri);
+    } catch {
+      return { ok: false, error: "session has no redirect uri" };
+    }
+    const callbackUrl = new URL(session.redirectUri);
+    callbackUrl.searchParams.set("code", options.code);
+    callbackUrl.searchParams.set("state", options.state ?? session.state);
+    const http = await this.rawCallbackGet(session, callbackUrl.toString());
+    const outcome = await this.finishSession(session, options.code);
+    return { ...outcome, http };
+  }
+
+  async cancelSignIn(session: SignInSession): Promise<void> {
+    if (session.finished) return;
+    session.cancelled = true;
+    try {
+      await session.cancel?.("cancelled");
+    } catch {
+      // cancellation still aborts the host signal below
+    }
+    session.controller.abort();
+    session.result = { type: "failed", error: "cancelled", code: "cancelled", cancelled: true };
+    session.finished = true;
+  }
+
+  async fresh(accountId: string, options: { force?: boolean; ignoreBackoff?: boolean } = {}): Promise<AuthRecord> {
+    const auth = this.authFile.get(accountId);
+    if (!auth) throw failure("account_removed", 404, `account ${accountId} is not signed in`);
+    const state = this.accounts.get(accountId);
+    if (state?.authState === "expired" || state?.authState === "revoked") {
+      throw failure("sign_in_expired", 401, "sign-in expired; sign in again", { signIn: "expired" });
+    }
+    const lead = this.plugin.auth?.refreshLead ?? 5 * 60 * 1000;
+    const now = this.clock.now();
+    if (!options.force && auth.expires - lead > now) return structuredClone(auth);
+    const backoff = this.renewBackoff.get(accountId);
+    if (!options.ignoreBackoff && backoff && backoff.until > now) {
+      if (auth.expires > now) return structuredClone(auth);
+      throw failure("credential_temporarily_unavailable", 503, "credential temporarily unavailable", { category: "auth" });
+    }
+    const inFlight = this.renewals.get(accountId);
+    if (inFlight) return structuredClone(await inFlight);
+    const before = structuredClone(auth);
+    const renewal = (async (): Promise<AuthRecord> => {
+      let updated: Partial<AuthRecord> | undefined;
+      try {
+        const refresh = this.plugin.auth?.refresh;
+        if (typeof refresh !== "function") throw failure("refresh_unavailable", 503, "auth.refresh hook missing");
+        updated = await refresh(structuredClone(before), PROVIDER_ID);
+      } catch (error) {
+        if (isPluginError(error) && error.signIn === "expired") {
+          if (state) state.authState = "expired";
+          throw error;
+        }
+        const failures = (backoff?.failures ?? 0) + 1;
+        const delay = Math.min(30_000 * 2 ** (failures - 1), 30 * 60_000);
+        this.renewBackoff.set(accountId, { failures, until: now + delay });
+        if (before.expires > now) return before;
+        throw failure("credential_temporarily_unavailable", 503, "credential temporarily unavailable", { category: "auth" });
+      }
+      const current = this.authFile.get(accountId);
+      if (!current) return before;
+      if (current.authVersion !== before.authVersion || current.credentialRef !== before.credentialRef) {
+        return structuredClone(current);
+      }
+      if (updated && typeof updated === "object") {
+        this.noteSecretFields(updated);
+        const merged = { ...current, ...updated } as AuthRecord;
+        this.authFile.set(accountId, merged);
+        this.authFileWrites += 1;
+        this.renewBackoff.delete(accountId);
+        return structuredClone(merged);
+      }
+      return structuredClone(current);
+    })();
+    this.renewals.set(accountId, renewal);
+    try {
+      return await renewal;
+    } finally {
+      this.renewals.delete(accountId);
+    }
+  }
+
+  async refresh(accountId: string): Promise<{ ok: boolean; auth?: AuthRecord; error?: string; code?: string; signIn?: string }> {
+    try {
+      const auth = await this.fresh(accountId, { force: true, ignoreBackoff: true });
+      return { ok: true, auth };
+    } catch (error) {
+      if (isPluginError(error)) return { ok: false, error: error.message, code: error.code, signIn: error.signIn };
+      return { ok: false, error: error instanceof Error ? error.message : String(error) };
+    }
+  }
+
+  async models(accountId: string, options: { refresh?: boolean; signal?: AbortSignal } = {}): Promise<Record<string, ModelEntry>> {
+    const auth = await this.fresh(accountId);
+    return this.runInAccount(accountId, async () => {
+      const models = this.plugin.provider?.models;
+      if (typeof models !== "function") throw new Error("provider.models hook missing");
+      return models(this.providerEntry(), { auth: structuredClone(auth), refresh: options.refresh, signal: options.signal });
+    });
+  }
+
+  async usage(accountId: string, options: UsageOptions = {}): Promise<UsageResult> {
+    const auth = await this.fresh(accountId);
+    return this.runInAccount(accountId, async () => {
+      const usage = this.plugin.auth?.usage;
+      if (typeof usage !== "function") throw new Error("auth.usage hook missing");
+      return usage(async () => structuredClone(auth), { account: accountId }, options);
+    });
+  }
+
+  async loader(
+    accountId: string,
+    options: { authOverride?: AuthRecord; skipFresh?: boolean } = {},
+  ): Promise<{ apiKey: string; baseURL: string; fetch: (url: string | URL | Request, init?: RequestInit) => Promise<Response> }> {
+    const auth = options.authOverride ?? (options.skipFresh ? this.authRecord(accountId) : await this.fresh(accountId));
+    return this.runInAccount(accountId, async () => {
+      const loader = this.plugin.auth?.loader;
+      if (typeof loader !== "function") throw new Error("auth.loader hook missing");
+      return loader(async () => structuredClone(auth), this.providerEntry());
+    });
+  }
+
+  async fetch(
+    accountId: string,
+    url: string | URL | Request,
+    init?: RequestInit,
+    options: { authOverride?: AuthRecord; skipFresh?: boolean } = {},
+  ): Promise<Response> {
+    const loader = await this.loader(accountId, options);
+    return loader.fetch(url, init);
+  }
+
+  async chat(
+    accountId: string,
+    request: Record<string, unknown>,
+    options: { authOverride?: AuthRecord; skipFresh?: boolean; headers?: Record<string, string>; signal?: AbortSignal } = {},
+  ): Promise<Response> {
+    return this.fetch(
+      accountId,
+      `${PROVIDER_API}/chat/completions`,
+      {
+        method: "POST",
+        headers: { "content-type": "application/json", ...(options.headers ?? {}) },
+        body: JSON.stringify(request),
+        signal: options.signal,
+      },
+      options,
+    );
+  }
+
+  signOut(accountId: string): void {
+    const auth = this.authFile.get(accountId);
+    this.authFile.delete(accountId);
+    if (auth?.credentialRef) {
+      this.secretStore.map.delete(auth.credentialRef);
+    }
+    const state = this.accounts.get(accountId);
+    if (state) {
+      state.removed = true;
+      state.enabled = false;
+      state.authState = "removed";
+    }
+    this.removedAccounts.add(accountId);
+    this.renewBackoff.delete(accountId);
+  }
+
+  setAccountEnabled(accountId: string, enabled: boolean): void {
+    const state = this.accounts.get(accountId);
+    if (state) state.enabled = enabled;
+  }
+
+  markAccount(accountId: string, authState: HostAccountState["authState"]): void {
+    const state = this.accounts.get(accountId);
+    if (state) state.authState = authState;
+  }
+
+  async reauthorize(
+    accountId: string,
+    overrides: Partial<AccountSeed> & { authVersion?: string; credentialRef?: string; accessToken?: string; refreshToken?: string; expires?: number } = {},
+  ): Promise<AuthRecord> {
+    const existing = this.authFile.get(accountId);
+    const upstreamAccount = this.upstream.account(accountId);
+    const authVersion = overrides.authVersion ?? `v${Number.parseInt((existing?.authVersion ?? "v1").replace(/\D/g, ""), 10) + 1 || 2}`;
+    const credentialRef = overrides.credentialRef ?? `cred-${accountId}-${authVersion}`;
+    const accessToken = overrides.accessToken ?? `access-${accountId}-${authVersion}`;
+    const refreshToken = overrides.refreshToken ?? `refresh-${accountId}-${authVersion}`;
+    const expires = overrides.expires ?? this.clock.now() + 3600_000;
+    const seed = accountSeed(accountId, {
+      subject: overrides.subject ?? existing?.subject ?? upstreamAccount.subject,
+      email: overrides.email ?? existing?.email ?? upstreamAccount.email,
+      project: overrides.project ?? existing?.project ?? upstreamAccount.project,
+      plan: overrides.plan ?? existing?.plan ?? upstreamAccount.plan,
+      tier: overrides.tier ?? existing?.tier ?? upstreamAccount.tier,
+      authVersion,
+      credentialRef,
+      accessToken,
+      refreshToken,
+      expires,
+      scopes: overrides.scopes ?? existing?.scopes ?? upstreamAccount.scopes,
+    });
+    Object.assign(upstreamAccount, seed, {
+      accessTokens: new Set([accessToken]),
+      refreshTokens: new Set([refreshToken]),
+      revoked: false,
+    });
+    this.secretStore.seed(credentialRef, { accessToken, refreshToken, expiresAt: expires });
+    this.seedAccount(seed);
+    this.renewBackoff.delete(accountId);
+    this.removedAccounts.delete(accountId);
+    return this.authRecord(accountId);
+  }
+}
+
+export async function createFakeHost(options: FakeHostOptions = {}): Promise<FakeMagpieHost> {
+  return FakeMagpieHost.create(options);
+}
+
+export { PluginError };
