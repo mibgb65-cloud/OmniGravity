@@ -1,6 +1,8 @@
+import { randomBytes as nodeRandomBytes } from "node:crypto";
+import { FIXED_ENDPOINTS, normalizePluginSettings } from "./config";
+import type { PluginSettings } from "./config";
 import type { HostCapabilities, OAuthAppConfig, SecretStore } from "./types";
 import type { DockerAdapter } from "./docker/types";
-import type { PluginSettings } from "./config";
 
 export type Transport = (input: string | URL | Request, init?: RequestInit) => Promise<Response>;
 
@@ -60,6 +62,67 @@ export interface ResolvedRuntime {
   docker?: DockerAdapter;
 }
 
-export function resolveRuntime(_overrides: RuntimeDeps = {}): ResolvedRuntime {
-  throw new Error("NOT_IMPLEMENTED: resolveRuntime");
+const noopLogger: Logger = {
+  debug: () => undefined,
+  info: () => undefined,
+  warn: () => undefined,
+  error: () => undefined,
+};
+
+function abortableSleep(ms: number, signal?: AbortSignal): Promise<void> {
+  if (signal?.aborted) return Promise.reject(new DOMException("Aborted", "AbortError"));
+  return new Promise<void>((resolve, reject) => {
+    const timer = setTimeout(() => {
+      cleanup();
+      resolve();
+    }, ms);
+    const onAbort = () => {
+      clearTimeout(timer);
+      cleanup();
+      reject(new DOMException("Aborted", "AbortError"));
+    };
+    const cleanup = () => signal?.removeEventListener("abort", onAbort);
+    signal?.addEventListener("abort", onAbort, { once: true });
+  });
+}
+
+function trustedEndpoint(value: string, name: string): string {
+  let parsed: URL;
+  try {
+    parsed = new URL(value);
+  } catch {
+    throw new Error(`invalid fixed endpoint ${name}`);
+  }
+  if (parsed.protocol !== "https:") throw new Error(`endpoint ${name} must be https`);
+  return value.replace(/\/+$/, "");
+}
+
+export function resolveRuntime(overrides: RuntimeDeps = {}): ResolvedRuntime {
+  const endpoints: EndpointSet = {
+    auth: trustedEndpoint(overrides.endpoints?.auth ?? FIXED_ENDPOINTS.auth, "auth"),
+    token: trustedEndpoint(overrides.endpoints?.token ?? FIXED_ENDPOINTS.token, "token"),
+    userInfo: trustedEndpoint(overrides.endpoints?.userInfo ?? FIXED_ENDPOINTS.userInfo, "userInfo"),
+    control: trustedEndpoint(overrides.endpoints?.control ?? FIXED_ENDPOINTS.control, "control"),
+    inference: trustedEndpoint(overrides.endpoints?.inference ?? FIXED_ENDPOINTS.inference, "inference"),
+  };
+  const settings = normalizePluginSettings(overrides.settings ?? {});
+  const oauthTimeoutMs =
+    overrides.oauthTimeoutMs ??
+    settings.oauthTimeoutMs ??
+    5 * 60 * 1000;
+  return {
+    now: overrides.now ?? (() => Date.now()),
+    sleep: overrides.sleep ?? abortableSleep,
+    transport: overrides.transport ?? ((input, init) => fetch(input as RequestInfo, init)),
+    secretStore: overrides.secretStore,
+    oauthApp: overrides.oauthApp ?? null,
+    oauthTimeoutMs,
+    endpoints,
+    settings,
+    loopback: overrides.loopback,
+    randomBytes: overrides.randomBytes ?? ((size: number) => new Uint8Array(nodeRandomBytes(size))),
+    logger: overrides.logger ?? noopLogger,
+    host: overrides.host,
+    docker: overrides.docker,
+  };
 }

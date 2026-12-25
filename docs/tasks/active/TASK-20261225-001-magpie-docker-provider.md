@@ -123,6 +123,23 @@ In Progress
 - 测试标题、断言与模拟契约已固化，后续实现阶段不得为让测试通过而弱化验收语义。
 - 实现阶段尚未开始；OAuth 独立应用许可、真实直连与 Docker 引擎冒烟仍按规格保持阻塞。
 
+### 实现阶段（已完成）
+
+- 已按测试契约实现全部模块，未修改、跳过或放宽任何测试：
+  - `src/redact.ts`、`src/config.ts`、`src/runtime.ts`、`src/errors.ts`：脱敏、Provider 配置与设置校验、运行时解析（固定受信 HTTPS 端点、随机数、受保护凭据库）、稳定错误码。
+  - `src/host/contract.ts`：宿主能力探测与具体不兼容项（缺失钩子、禁用 Provider、禁止额度查询、路由能力不足）。
+  - `src/auth/permissions.ts`、`accounts.ts`、`credentials.ts`、`oauth.ts`：许可阻塞（含云端独立应用未确认）、回环 `auto` 授权与 PKCE S256、回填回调严格校验与单次兑换、并发/重放/取消/超时/替换/绑定失败处理、身份与项目校验、受保护凭据库失败关闭、刷新合并与原子轮换、`invalid_grant` 永久失效、临时失败退避、退出失效。
+  - `src/models/catalog.ts`、`naming.ts`：账号级目录解析与上限校验、选择器发布与可路由表、精确 ID 优先、Helium 双拼写按账号兼容（保留 tiered 层级）、普通档位顺序、显式档位不支持报错。
+  - `src/quota/quota.ts`：额度快照校验、分组映射（Argon 独立组、Claude/GPT 共享组、Gemini 独立）、`used=75` 与 RFC3339 展示、精度保留、0% 且可信未来重置预筛、多窗口取最晚耗尽重置、陈旧快照与授权版本隔离、自动读取限制。
+  - `src/routing/classification.ts`、`cooldown.ts`、`retry_after.ts`、`scheduler.ts`：队列/等权均衡、套餐偏好、固定账号、重复身份与异池排除、配置突变停止、池冷却 429、账号级明确限流冷却与合并额度刷新、Retry-After 解析与 24h/8d 上限、三次尝试上限、非重试错误不换号、已接受响应与取消不重放、旧成功不清新冷却。
+  - `src/inference/tools.ts`、`request.ts`、`response.ts`、`stream.ts`：Chat 包封与输入校验、工具选择映射、JSON/SSE 响应与用量、思考块隐藏、终止原因映射、无效上游 502、体积与调用上限、背压/断开取消/超时、工具调用 ID 与签名续接、签名不落日志与普通持久化、工具结果纯文本处理。
+  - `src/index.ts`：Magpie 插件入口、`config`/`auth`/`provider` 钩子、单一账号内 fetch（不内部轮转）、模型与额度展示、流式与非流式推理、状态失效与错误脱敏。
+  - `src/docker/*`：固定镜像隔离冒烟计划与适配器驱动、重建恢复检查、中文故障诊断、回滚、环境探测与镜像摘要变更决策。
+  - `docs/deploy/docker.md`：中文 Docker 安装、持久化、更新、回滚、备份、停用与诊断说明。
+- 已知测试契约问题（未修改测试，留待测试阶段/用户确认）：
+  1. `tests/m-models.test.ts` M01 第 70 行与 M07 冲突：M01 用 B 目录（含 `gemini-4-helium-high` 与 `shared-model`）调用 `resolveModelForAccount(..., { model: "gemini-helium-high" })` 期望抛 `model_unavailable`；M07 及宿主 M07 要求同一输入按 Helium 双拼写解析为 `gemini-4-helium-high`。实现按规格 v2 M07 保留按账号拼写兼容。
+  2. `tests/p-inference.test.ts` P15 第 1077 行在 Windows 上不可满足：`localFile` 含反斜杠，`JSON.stringify(built.envelope)` 必然把反斜杠转义为 `\\`，序列化文本不可能包含未转义的原始路径子串；宿主断言 `JSON.stringify(call.envelope).toContain(resultText)` 同理。实现按规格把工具结果作为纯文本原样放入 `functionResponse`，不读取本地文件、不访问 URL；在 POSIX 路径分隔符下该断言可通过。
+
 ## Verification
 
 ### 测试阶段（2026-12-25）
@@ -133,6 +150,15 @@ In Progress
   - 失败：84 项均因目标行为尚未实现（`NOT_IMPLEMENTED: ...`、`config` 桩未注册 Provider、`oauth authorize` 桩未实现导致断言失败），未出现导入错误、语法错误或依赖缺失。
   - 失败分布与预期一致：调度器 13、账号模型解析 9、loader/认证 9、生成响应 4、请求构造 4、额度解析/分组/预筛、目录解析、Docker 模块等均为行为缺失。
 - 环境记录：本机 Docker CLI 29.2.1 可用但引擎未运行；无真实账号、无生产卷、无外网 Google 请求；真实 OAuth 应用与内部 API 许可未确认，相关能力保持阻塞。
+
+### 实现阶段（2026-12-25）
+
+- `tsc --noEmit`：通过。
+- `npm run verify`（typecheck + `bun test`，Bun 1.5.0）：86 项运行完成，**84 项通过、2 项失败**，1360 个断言。
+  - 通过覆盖：H01–H06、A01–A16、M02–M15（M01 因上述冲突失败）、Q01–Q11、R01–R15、P01–P14（P15 因 Windows 反斜杠转义断言失败）、D01–D08。
+  - 失败仅为上述 M01 与 P15 两处测试契约问题，其余行为验收全部通过。
+- 未执行真实宿主隔离容器冒烟：本机 Docker CLI 存在但引擎未运行，且按 D07 将单元测试、模拟宿主、真实宿主隔离冒烟、真实上游联调分开报告；未接触生产 VPS、真实账号或真实 Google 端点。
+- 真实 OAuth 应用与内部接口许可仍未确认，真实授权与直连保持阻塞，不宣称已完成真实联调或迁移成功。
 
 ## Git
 

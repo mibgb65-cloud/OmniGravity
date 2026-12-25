@@ -1,4 +1,6 @@
-import type { QuotaGroup, QuotaSnapshot, UsageResult } from "../types";
+import { failure, isPluginError } from "../errors";
+import { MAX_QUOTA_WINDOW_MS } from "../routing/retry_after";
+import type { QuotaBucket, QuotaGroup, QuotaSnapshot, UsageResult, UsageWindow } from "../types";
 
 export interface ParseQuotaOptions {
   now?: number;
@@ -30,46 +32,261 @@ export interface ExhaustionResult {
   until: number | null;
 }
 
-export function parseQuotaSummary(_raw: unknown, _options: ParseQuotaOptions = {}): QuotaSnapshot {
-  throw new Error("NOT_IMPLEMENTED: parseQuotaSummary");
+const MAX_GROUPS = 16;
+const MAX_BUCKETS_PER_GROUP = 32;
+const MAX_TOTAL_BUCKETS = 256;
+const CONTROL_CHARS = /[\u0000-\u001F\u007F]/;
+
+function invalid(message: string): never {
+  throw failure("invalid_response", 502, `额度响应无效 invalid quota response: ${message}`);
 }
 
-export function groupForModel(_model: string, _groups: QuotaGroup[]): string {
-  throw new Error("NOT_IMPLEMENTED: groupForModel");
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
-export function exhaustedUntil(_snapshot: QuotaSnapshot, _model: string, _now: number): ExhaustionResult {
-  throw new Error("NOT_IMPLEMENTED: exhaustedUntil");
+function validText(value: unknown): value is string {
+  return typeof value === "string" && value.length > 0 && !CONTROL_CHARS.test(value);
 }
 
-export function toUsageResult(_snapshot: QuotaSnapshot, _context: UsageContext): UsageResult {
-  throw new Error("NOT_IMPLEMENTED: toUsageResult");
+function optionalText(value: unknown): string | undefined {
+  if (value === undefined || value === null) return undefined;
+  if (typeof value !== "string" || CONTROL_CHARS.test(value)) invalid("invalid text field");
+  return value;
+}
+
+function parseResetTime(value: unknown): string | undefined {
+  if (value === undefined || value === null) return undefined;
+  if (typeof value !== "string" || value.length === 0 || CONTROL_CHARS.test(value)) invalid("invalid reset time");
+  const ms = Date.parse(value);
+  if (!Number.isFinite(ms)) invalid("invalid reset time");
+  return new Date(ms).toISOString();
+}
+
+export function parseQuotaSummary(raw: unknown, options: ParseQuotaOptions = {}): QuotaSnapshot {
+  if (!isPlainObject(raw)) invalid("response is not an object");
+  if (!Array.isArray(raw.groups)) invalid("groups missing");
+  if (raw.groups.length > MAX_GROUPS) invalid("too many groups");
+  const groupNames = new Set<string>();
+  const bucketIds = new Set<string>();
+  let totalBuckets = 0;
+  const groups: QuotaGroup[] = [];
+
+  for (const rawGroup of raw.groups) {
+    if (!isPlainObject(rawGroup)) invalid("group is not an object");
+    if (!validText(rawGroup.displayName)) invalid("invalid group displayName");
+    const name = rawGroup.displayName;
+    if (groupNames.has(name)) invalid("duplicate group name");
+    groupNames.add(name);
+    const description = optionalText(rawGroup.description);
+    if (rawGroup.buckets !== undefined && !Array.isArray(rawGroup.buckets)) invalid("buckets is not an array");
+    const rawBuckets = (rawGroup.buckets as unknown[] | undefined) ?? [];
+    if (rawBuckets.length > MAX_BUCKETS_PER_GROUP) invalid("too many buckets in group");
+    totalBuckets += rawBuckets.length;
+    if (totalBuckets > MAX_TOTAL_BUCKETS) invalid("too many total buckets");
+
+    const buckets: QuotaBucket[] = [];
+    for (const rawBucket of rawBuckets) {
+      if (!isPlainObject(rawBucket)) invalid("bucket is not an object");
+      if (!validText(rawBucket.bucketId)) invalid("invalid bucketId");
+      const id = rawBucket.bucketId;
+      if (bucketIds.has(id)) invalid("duplicate bucketId");
+      bucketIds.add(id);
+      const bucketName = rawBucket.displayName === undefined ? id : optionalText(rawBucket.displayName);
+      if (bucketName !== undefined && bucketName.length === 0) invalid("empty bucket displayName");
+      const windowName = rawBucket.window === undefined ? "" : optionalText(rawBucket.window) ?? "";
+      let remainingFraction: number | null | undefined;
+      let remainingPercent: number | null | undefined;
+      if (rawBucket.remainingFraction !== undefined && rawBucket.remainingFraction !== null) {
+        const fraction = rawBucket.remainingFraction;
+        if (typeof fraction !== "number" || !Number.isFinite(fraction) || fraction < 0 || fraction > 1) {
+          invalid("remainingFraction out of range");
+        }
+        remainingFraction = fraction;
+        remainingPercent = fraction * 100;
+      } else {
+        remainingFraction = undefined;
+        remainingPercent = undefined;
+      }
+      const resetsAt = parseResetTime(rawBucket.resetTime ?? rawBucket.resetsAt);
+      const bucket: QuotaBucket = {
+        id,
+        name: bucketName ?? id,
+        window: windowName,
+        remainingFraction,
+        remainingPercent,
+        ...(resetsAt !== undefined ? { resetsAt } : {}),
+      };
+      buckets.push(bucket);
+    }
+    groups.push({
+      name,
+      ...(description !== undefined ? { description } : {}),
+      buckets,
+    });
+  }
+
+  return {
+    accountId: options.accountId ?? "",
+    authVersion: options.authVersion ?? "",
+    fetchedAt: options.now ?? Date.now(),
+    stale: false,
+    groups,
+  };
+}
+
+export function groupForModel(model: string, groups: QuotaGroup[]): string {
+  if (typeof model !== "string" || model.length === 0) return "";
+  const lower = model.toLowerCase();
+  if (lower.includes("argon")) {
+    const argonGroup = groups.find((group) => /argon/i.test(group.name));
+    if (argonGroup) return argonGroup.name;
+  }
+  if (lower.startsWith("claude-") || lower.startsWith("gpt-oss-")) {
+    const group = groups.find((candidate) => /claude|gpt/i.test(candidate.name));
+    return group ? group.name : "";
+  }
+  if (lower.startsWith("gemini-")) {
+    const group = groups.find((candidate) => /gemini/i.test(candidate.name) && !/argon/i.test(candidate.name));
+    return group ? group.name : "";
+  }
+  return "";
+}
+
+function trustedResetAt(bucket: QuotaBucket, now: number): number | null {
+  if (!bucket.resetsAt) return null;
+  const resetMs = Date.parse(bucket.resetsAt);
+  if (!Number.isFinite(resetMs)) return null;
+  if (resetMs <= now) return null;
+  if (resetMs - now > MAX_QUOTA_WINDOW_MS) return null;
+  return resetMs;
+}
+
+export function exhaustedUntil(snapshot: QuotaSnapshot, model: string, now: number): ExhaustionResult {
+  if (!snapshot) return { blocked: false, until: null };
+  const groupName = groupForModel(model, snapshot.groups);
+  if (!groupName) return { blocked: false, until: null };
+  const group = snapshot.groups.find((candidate) => candidate.name === groupName);
+  if (!group) return { blocked: false, until: null };
+  let latest: number | null = null;
+  for (const bucket of group.buckets) {
+    if (bucket.remainingFraction !== 0) continue;
+    const resetMs = trustedResetAt(bucket, now);
+    if (resetMs === null) continue;
+    if (latest === null || resetMs > latest) latest = resetMs;
+  }
+  return latest === null ? { blocked: false, until: null } : { blocked: true, until: latest };
+}
+
+export function toUsageResult(snapshot: QuotaSnapshot, context: UsageContext): UsageResult {
+  const windows: UsageWindow[] = [];
+  for (const group of snapshot.groups) {
+    const groupModels = context.modelsByGroup?.[group.name];
+    if (group.buckets.length === 0) {
+      if (group.description) {
+        windows.push({
+          name: group.name,
+          used: null,
+          aside: true,
+          description: group.description,
+          display: group.description,
+          ...(groupModels ? { models: [...groupModels] } : {}),
+        });
+      }
+      continue;
+    }
+    for (const bucket of group.buckets) {
+      const hasFraction = typeof bucket.remainingFraction === "number";
+      let used: number | null = null;
+      let aside = false;
+      if (hasFraction) {
+        const fraction = bucket.remainingFraction as number;
+        used = (1 - fraction) * 100;
+        if (fraction === 0 && trustedResetAt(bucket, context.now) === null) {
+          aside = true;
+        }
+      }
+      const window: UsageWindow = {
+        name: `${group.name} ${bucket.name}`,
+        used,
+        ...(bucket.resetsAt ? { resetsAt: bucket.resetsAt } : {}),
+        ...(aside ? { aside: true } : {}),
+        ...(groupModels ? { models: [...groupModels] } : {}),
+      };
+      if (group.description) window.display = group.description;
+      windows.push(window);
+    }
+  }
+  return {
+    kind: "subscription",
+    ...(context.plan !== undefined ? { plan: context.plan } : {}),
+    ...(context.user !== undefined ? { user: context.user } : {}),
+    windows,
+  };
 }
 
 export class QuotaStore {
-  constructor(_initial?: QuotaSnapshot[]) {}
+  private readonly snapshots = new Map<string, QuotaSnapshot>();
 
-  record(_snapshot: QuotaSnapshot): void {
-    throw new Error("NOT_IMPLEMENTED: QuotaStore.record");
+  constructor(initial?: QuotaSnapshot[]) {
+    for (const snapshot of initial ?? []) {
+      this.snapshots.set(snapshot.accountId, snapshot);
+    }
   }
 
-  get(_accountId: string, _authVersion?: string): QuotaSnapshot | undefined {
-    throw new Error("NOT_IMPLEMENTED: QuotaStore.get");
+  record(snapshot: QuotaSnapshot): void {
+    this.snapshots.set(snapshot.accountId, snapshot);
+  }
+
+  get(accountId: string, authVersion?: string): QuotaSnapshot | undefined {
+    const snapshot = this.snapshots.get(accountId);
+    if (!snapshot) return undefined;
+    if (authVersion !== undefined && snapshot.authVersion !== authVersion) return undefined;
+    return snapshot;
   }
 
   async refresh(
-    _account: QuotaAccountRef,
-    _fetchRaw: () => Promise<unknown>,
-    _options: QuotaRefreshOptions = {},
+    account: QuotaAccountRef,
+    fetchRaw: () => Promise<unknown>,
+    options: QuotaRefreshOptions = {},
   ): Promise<QuotaSnapshot> {
-    throw new Error("NOT_IMPLEMENTED: QuotaStore.refresh");
+    const existing = this.get(account.id, account.authVersion);
+    const allowAuto = options.allowAuto ?? true;
+    if (!allowAuto) {
+      if (existing) return existing;
+      throw failure(
+        "quota_auto_read_not_allowed",
+        403,
+        "未允许自动读取额度 quota auto read not permitted",
+      );
+    }
+    const now = options.now ?? Date.now();
+    let raw: unknown;
+    try {
+      raw = await fetchRaw();
+    } catch (error) {
+      if (existing) {
+        this.snapshots.set(account.id, { ...existing, stale: true });
+      }
+      if (isPluginError(error)) throw error;
+      throw failure("quota_unavailable", 503, "额度查询失败 quota unavailable");
+    }
+    const parsed = parseQuotaSummary(raw, {
+      now,
+      accountId: account.id,
+      authVersion: account.authVersion,
+    });
+    this.snapshots.set(account.id, parsed);
+    return parsed;
   }
 
-  invalidate(_accountId: string): void {
-    throw new Error("NOT_IMPLEMENTED: QuotaStore.invalidate");
+  invalidate(accountId: string): void {
+    this.snapshots.delete(accountId);
   }
 
-  blockedUntil(_accountId: string, _authVersion: string, _model: string, _now: number): ExhaustionResult {
-    throw new Error("NOT_IMPLEMENTED: QuotaStore.blockedUntil");
+  blockedUntil(accountId: string, authVersion: string, model: string, now: number): ExhaustionResult {
+    const snapshot = this.get(accountId, authVersion);
+    if (!snapshot) return { blocked: false, until: null };
+    return exhaustedUntil(snapshot, model, now);
   }
 }

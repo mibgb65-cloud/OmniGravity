@@ -1,3 +1,4 @@
+import { failure } from "../errors";
 import type { SecretRecord, SecretStore } from "../types";
 
 export interface CredentialVault {
@@ -8,15 +9,109 @@ export interface CredentialVault {
   exists(ref: string): Promise<boolean>;
 }
 
-export function createCredentialVault(_store: SecretStore | undefined): CredentialVault {
-  const unimplemented = (method: string): never => {
-    throw new Error(`NOT_IMPLEMENTED: credential vault ${method}`);
-  };
+function requireStore(store: SecretStore | undefined): SecretStore {
+  if (!store) {
+    throw failure("credential_store_unavailable", 503, "凭据存储不可用：缺少受保护的 secret store (credential store unavailable)");
+  }
+  return store;
+}
+
+function requireProtected(store: SecretStore): void {
+  if (!store.isProtected) {
+    throw failure(
+      "credential_store_unprotected",
+      503,
+      "凭据存储未受保护：拒绝明文保存 (secret store plaintext not protected)",
+    );
+  }
+}
+
+export function createCredentialVault(store: SecretStore | undefined): CredentialVault {
   return {
-    save: async () => unimplemented("save"),
-    load: async () => unimplemented("load"),
-    remove: async () => unimplemented("remove"),
-    updateIfVersion: async () => unimplemented("updateIfVersion"),
-    exists: async () => unimplemented("exists"),
+    async save(ref: string, secret: SecretRecord, expectedAuthVersion?: string): Promise<void> {
+      const target = requireStore(store);
+      requireProtected(target);
+      if (!ref) throw failure("credential_store_invalid", 500, "凭据引用无效 credential reference invalid");
+      const value: SecretRecord = {
+        ...secret,
+        ...(expectedAuthVersion ? { authVersion: expectedAuthVersion } : {}),
+      };
+      try {
+        await target.put(ref, value);
+      } catch (error) {
+        if (error instanceof Error && /read-only|readonly|refus/i.test(error.message)) {
+          throw failure(
+            "credential_store_readonly",
+            503,
+            "凭据存储只读或被拒绝写入 (secret store readonly write refused)",
+          );
+        }
+        throw failure(
+          "credential_store_write_failed",
+          503,
+          "凭据存储写入失败 (secret store unavailable/write failed)",
+        );
+      }
+    },
+
+    async load(ref: string): Promise<SecretRecord | null> {
+      const target = requireStore(store);
+      requireProtected(target);
+      if (!ref) throw failure("credential_store_invalid", 500, "凭据引用无效 credential reference invalid");
+      try {
+        return await target.get(ref);
+      } catch {
+        throw failure(
+          "credential_store_unavailable",
+          503,
+          "凭据存储不可用 (secret store unavailable/credential read failed)",
+        );
+      }
+    },
+
+    async remove(ref: string): Promise<void> {
+      const target = requireStore(store);
+      requireProtected(target);
+      try {
+        await target.delete(ref);
+      } catch {
+        throw failure("credential_store_unavailable", 503, "凭据存储不可用 (secret store delete failed)");
+      }
+    },
+
+    async updateIfVersion(ref: string, expectedAuthVersion: string, secret: SecretRecord): Promise<boolean> {
+      const target = requireStore(store);
+      requireProtected(target);
+      let current: SecretRecord | null;
+      try {
+        current = await target.get(ref);
+      } catch {
+        throw failure("credential_store_unavailable", 503, "凭据存储不可用 (secret store unavailable)");
+      }
+      if (!current) return false;
+      if (typeof current.authVersion === "string" && current.authVersion !== expectedAuthVersion) {
+        return false;
+      }
+      const value: SecretRecord = { ...secret, authVersion: expectedAuthVersion };
+      try {
+        await target.put(ref, value);
+      } catch (error) {
+        if (error instanceof Error && /read-only|readonly|refus/i.test(error.message)) {
+          throw failure("credential_store_readonly", 503, "凭据存储只读或被拒绝写入 (secret store readonly)");
+        }
+        throw failure("credential_store_write_failed", 503, "凭据存储写入失败 (secret store write failed)");
+      }
+      return true;
+    },
+
+    async exists(ref: string): Promise<boolean> {
+      const target = requireStore(store);
+      requireProtected(target);
+      try {
+        return (await target.get(ref)) !== null;
+      } catch {
+        throw failure("credential_store_unavailable", 503, "凭据存储不可用 (secret store unavailable)");
+      }
+    },
   };
 }

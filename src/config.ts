@@ -1,4 +1,5 @@
-import type { ProviderConfigEntry, RoutingConfig } from "./types";
+import { failure } from "./errors";
+import type { ModelEntry, ProviderConfigEntry, RoutingConfig } from "./types";
 
 export const PROVIDER_ID = "omnigravity";
 export const PROVIDER_NAME = "OmniGravity";
@@ -26,10 +27,69 @@ export interface ProviderConfigBuildOptions {
   models?: Record<string, unknown>;
 }
 
-export function buildProviderConfigEntry(_options: ProviderConfigBuildOptions = {}): ProviderConfigEntry {
-  throw new Error("NOT_IMPLEMENTED: buildProviderConfigEntry");
+export function buildProviderConfigEntry(options: ProviderConfigBuildOptions = {}): ProviderConfigEntry {
+  return {
+    name: PROVIDER_NAME,
+    npm: PROVIDER_NPM,
+    api: PROVIDER_API,
+    website: "https://github.com/yetone/magpie",
+    models: { ...((options.models ?? {}) as Record<string, ModelEntry>) },
+  };
 }
 
-export function normalizePluginSettings(_raw: unknown): PluginSettings {
-  throw new Error("NOT_IMPLEMENTED: normalizePluginSettings");
+const VALID_MODES = new Set(["queue", "balanced"]);
+const VALID_TIERS = new Set(["ultra-20x", "ultra-5x", "pro", "free"]);
+
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function validatePositiveNumber(value: unknown, name: string): number | undefined {
+  if (value === undefined) return undefined;
+  if (typeof value !== "number" || !Number.isFinite(value) || value <= 0) {
+    throw failure("configuration_unavailable", 500, `配置不可用：${name} 无效 (configuration unavailable)`);
+  }
+  return value;
+}
+
+export function normalizePluginSettings(raw: unknown): PluginSettings {
+  if (raw === undefined || raw === null) return {};
+  if (!isPlainObject(raw)) {
+    throw failure("configuration_unavailable", 500, "配置不可用：设置必须是对象 (configuration unavailable)");
+  }
+  const settings: PluginSettings = {};
+  if (raw.routing !== undefined) {
+    if (!isPlainObject(raw.routing)) {
+      throw failure("configuration_unavailable", 500, "配置不可用：路由设置无效 (configuration unavailable)");
+    }
+    const routing = raw.routing as Record<string, unknown>;
+    if (routing.mode !== undefined && (typeof routing.mode !== "string" || !VALID_MODES.has(routing.mode))) {
+      throw failure("configuration_unavailable", 500, "配置不可用：无效调度模式 (configuration unavailable)");
+    }
+    if (routing.preferredTier !== undefined && (typeof routing.preferredTier !== "string" || !VALID_TIERS.has(routing.preferredTier))) {
+      throw failure("configuration_unavailable", 500, "配置不可用：无效套餐偏好 (configuration unavailable)");
+    }
+    if (routing.fixedAccount !== undefined && (typeof routing.fixedAccount !== "string" || routing.fixedAccount.length === 0)) {
+      throw failure("configuration_unavailable", 500, "配置不可用：固定账号无效 (configuration unavailable)");
+    }
+    if (routing.autoSwitch !== undefined && typeof routing.autoSwitch !== "boolean") {
+      throw failure("configuration_unavailable", 500, "配置不可用：自动切换设置无效 (configuration unavailable)");
+    }
+    settings.routing = { ...(routing as Partial<RoutingConfig>) };
+  }
+  if (raw.allowQuotaAutoRead !== undefined) {
+    if (typeof raw.allowQuotaAutoRead !== "boolean") {
+      throw failure("configuration_unavailable", 500, "配置不可用：额度自动读取设置无效 (configuration unavailable)");
+    }
+    settings.allowQuotaAutoRead = raw.allowQuotaAutoRead;
+  }
+  const requestTimeoutMs = validatePositiveNumber(raw.requestTimeoutMs, "requestTimeoutMs");
+  const catalogTimeoutMs = validatePositiveNumber(raw.catalogTimeoutMs, "catalogTimeoutMs");
+  const quotaTimeoutMs = validatePositiveNumber(raw.quotaTimeoutMs, "quotaTimeoutMs");
+  const oauthTimeoutMs = validatePositiveNumber(raw.oauthTimeoutMs, "oauthTimeoutMs");
+  if (requestTimeoutMs !== undefined) settings.requestTimeoutMs = requestTimeoutMs;
+  if (catalogTimeoutMs !== undefined) settings.catalogTimeoutMs = catalogTimeoutMs;
+  if (quotaTimeoutMs !== undefined) settings.quotaTimeoutMs = quotaTimeoutMs;
+  if (oauthTimeoutMs !== undefined) settings.oauthTimeoutMs = oauthTimeoutMs;
+  return settings;
 }

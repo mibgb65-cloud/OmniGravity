@@ -1,3 +1,5 @@
+import { failure } from "../errors";
+
 export interface AccountIdentity {
   subject: string;
   email: string;
@@ -32,34 +34,77 @@ export interface AccountBinding {
   scopes?: string[];
 }
 
-export function bindAccount(_input: AccountBindingInput): AccountBinding {
-  throw new Error("NOT_IMPLEMENTED: bindAccount");
+export function bindAccount(input: AccountBindingInput): AccountBinding {
+  const subject = input.identity?.subject?.trim();
+  if (!subject) {
+    throw failure("invalid_identity", 401, "身份主体缺失 identity subject missing");
+  }
+  if (!input.identity.verified) {
+    throw failure("email_not_verified", 403, "邮箱未验证 email not verified");
+  }
+  if (!input.project?.project) {
+    throw failure("project_unavailable", 403, "项目不可用或无访问权限 project unavailable");
+  }
+  if (!Number.isFinite(input.expires) || input.expires <= 1e12) {
+    throw failure("invalid_expiry", 502, "有效期非法 invalid expiry");
+  }
+  if (!input.credentialRef) {
+    throw failure("invalid_credential_ref", 500, "凭据引用缺失 credential reference missing");
+  }
+  return {
+    subject,
+    accountId: subject,
+    credentialRef: input.credentialRef,
+    authVersion: input.authVersion,
+    project: input.project.project,
+    plan: input.project.plan,
+    ...(input.project.tier ? { tier: input.project.tier } : {}),
+    email: input.identity.email,
+    expires: input.expires,
+    ...(input.scopes ? { scopes: [...input.scopes] } : {}),
+  };
 }
 
 export class AccountRegistry {
-  constructor(_initial?: AccountBinding[]) {}
+  private readonly byId = new Map<string, AccountBinding>();
 
-  async register(_binding: AccountBinding): Promise<AccountBinding> {
-    throw new Error("NOT_IMPLEMENTED: AccountRegistry.register");
+  constructor(initial?: AccountBinding[]) {
+    for (const binding of initial ?? []) {
+      this.byId.set(binding.accountId, { ...binding });
+    }
   }
 
-  async remove(_accountId: string): Promise<void> {
-    throw new Error("NOT_IMPLEMENTED: AccountRegistry.remove");
+  async register(binding: AccountBinding): Promise<AccountBinding> {
+    for (const [id, existing] of this.byId.entries()) {
+      if (existing.subject === binding.subject && id !== binding.accountId) {
+        this.byId.delete(id);
+      }
+    }
+    const stored = { ...binding };
+    this.byId.set(stored.accountId, stored);
+    return { ...stored };
   }
 
-  async get(_accountId: string): Promise<AccountBinding | undefined> {
-    throw new Error("NOT_IMPLEMENTED: AccountRegistry.get");
+  async remove(accountId: string): Promise<void> {
+    this.byId.delete(accountId);
+  }
+
+  async get(accountId: string): Promise<AccountBinding | undefined> {
+    const found = this.byId.get(accountId);
+    return found ? { ...found } : undefined;
   }
 
   async list(): Promise<AccountBinding[]> {
-    throw new Error("NOT_IMPLEMENTED: AccountRegistry.list");
+    return Array.from(this.byId.values()).map((binding) => ({ ...binding }));
   }
 
-  async reauthorize(_accountId: string, _binding: AccountBinding): Promise<AccountBinding> {
-    throw new Error("NOT_IMPLEMENTED: AccountRegistry.reauthorize");
+  async reauthorize(accountId: string, binding: AccountBinding): Promise<AccountBinding> {
+    this.byId.set(accountId, { ...binding, accountId });
+    return { ...binding, accountId };
   }
 
-  async isCurrent(_accountId: string, _authVersion: string): Promise<boolean> {
-    throw new Error("NOT_IMPLEMENTED: AccountRegistry.isCurrent");
+  async isCurrent(accountId: string, authVersion: string): Promise<boolean> {
+    const found = this.byId.get(accountId);
+    return Boolean(found && found.authVersion === authVersion);
   }
 }

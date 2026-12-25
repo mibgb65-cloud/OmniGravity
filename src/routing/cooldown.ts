@@ -6,26 +6,48 @@ export interface CooldownEntry {
   code: string;
 }
 
+function keyOf(accountId: string, model: string): string {
+  return `${accountId}|${model}`;
+}
+
 export class CooldownStore {
-  constructor(_initial?: CooldownEntry[]) {}
+  private readonly entries = new Map<string, CooldownEntry>();
 
-  set(_entry: CooldownEntry): void {
-    throw new Error("NOT_IMPLEMENTED: CooldownStore.set");
+  constructor(initial?: CooldownEntry[]) {
+    for (const entry of initial ?? []) {
+      this.entries.set(keyOf(entry.accountId, entry.model), { ...entry });
+    }
   }
 
-  wait(_accountId: string, _authVersion: string, _model: string, _now: number): number {
-    throw new Error("NOT_IMPLEMENTED: CooldownStore.wait");
+  set(entry: CooldownEntry): void {
+    const key = keyOf(entry.accountId, entry.model);
+    const existing = this.entries.get(key);
+    if (existing && existing.authVersion === entry.authVersion && existing.until > entry.until) {
+      return;
+    }
+    this.entries.set(key, { ...entry });
   }
 
-  clear(_accountId: string): void {
-    throw new Error("NOT_IMPLEMENTED: CooldownStore.clear");
+  wait(accountId: string, authVersion: string, model: string, now: number): number {
+    const entry = this.entries.get(keyOf(accountId, model));
+    if (!entry) return 0;
+    if (entry.authVersion !== authVersion) return 0;
+    if (entry.until <= now) return 0;
+    return entry.until - now;
+  }
+
+  clear(accountId: string): void {
+    for (const [key, entry] of Array.from(this.entries.entries())) {
+      if (entry.accountId === accountId) this.entries.delete(key);
+    }
   }
 
   snapshot(): CooldownEntry[] {
-    throw new Error("NOT_IMPLEMENTED: CooldownStore.snapshot");
+    return Array.from(this.entries.values()).map((entry) => ({ ...entry }));
   }
 
-  get(_accountId: string, _model: string): CooldownEntry | undefined {
-    throw new Error("NOT_IMPLEMENTED: CooldownStore.get");
+  get(accountId: string, model: string): CooldownEntry | undefined {
+    const entry = this.entries.get(keyOf(accountId, model));
+    return entry ? { ...entry } : undefined;
   }
 }

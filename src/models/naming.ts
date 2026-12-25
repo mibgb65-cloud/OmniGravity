@@ -1,3 +1,4 @@
+import { failure } from "../errors";
 import type { AccountCatalog, ResolvedModel } from "../types";
 
 export const HELIUM_SPELLINGS: Record<string, string> = {
@@ -23,10 +24,149 @@ export interface ModelResolutionRequest {
   bodyEffort?: string;
 }
 
-export function modelFamily(_model: string): string {
-  throw new Error("NOT_IMPLEMENTED: modelFamily");
+export function modelFamily(model: string): string {
+  if (model.startsWith("claude-")) return "claude";
+  if (model.startsWith("gpt-oss-")) return "gpt-oss";
+  if (model.startsWith("gemini-")) return "gemini";
+  return "other";
 }
 
-export function resolveModelForAccount(_catalog: AccountCatalog, _request: ModelResolutionRequest): ResolvedModel {
-  throw new Error("NOT_IMPLEMENTED: resolveModelForAccount");
+interface ParsedModelId {
+  base: string;
+  tiered: boolean;
+  effort?: string;
+}
+
+function parseModelId(model: string): ParsedModelId {
+  const tieredIndex = model.indexOf("-tiered");
+  if (tieredIndex > 0) {
+    const after = model.slice(tieredIndex + "-tiered".length);
+    if (after === "") {
+      return { base: model.slice(0, tieredIndex), tiered: true };
+    }
+    if (after.startsWith("-")) {
+      const effort = after.slice(1);
+      if (effort.length > 0) {
+        return { base: model.slice(0, tieredIndex), tiered: true, effort };
+      }
+    }
+  }
+  const lastDash = model.lastIndexOf("-");
+  if (lastDash > 0) {
+    const suffix = model.slice(lastDash + 1);
+    if (KNOWN_EFFORTS.has(suffix)) {
+      return { base: model.slice(0, lastDash), tiered: false, effort: suffix };
+    }
+  }
+  return { base: model, tiered: false };
+}
+
+function spellingsFor(base: string): string[] {
+  const alternate = HELIUM_SPELLINGS[base];
+  return alternate ? [base, alternate] : [base];
+}
+
+function layerSuffix(tiered: boolean): string {
+  return tiered ? "-tiered" : "";
+}
+
+function unavailable(model: string): never {
+  throw failure("model_unavailable", 404, `模型不可用 model unavailable: ${model}`);
+}
+
+function unsupportedEffort(model: string, effort: string): never {
+  throw failure("unsupported_effort", 400, `不支持的档位 unsupported effort: ${effort} (model ${model})`);
+}
+
+function familyExistsInLayer(catalog: AccountCatalog, variants: string[], tiered: boolean): boolean {
+  for (const id of Object.keys(catalog.routable)) {
+    const parsed = parseModelId(id);
+    if (parsed.tiered !== tiered) continue;
+    if (variants.includes(parsed.base)) return true;
+  }
+  return false;
+}
+
+export function resolveModelForAccount(catalog: AccountCatalog, request: ModelResolutionRequest): ResolvedModel {
+  if (!catalog) unavailable(request?.model ?? "");
+  const model = request?.model;
+  if (typeof model !== "string" || model.length === 0) unavailable(String(model ?? ""));
+
+  const exactEntry = catalog.routable[model];
+  if (exactEntry) {
+    return {
+      requestedModel: model,
+      upstreamModel: model,
+      exact: true,
+      family: exactEntry.family ?? modelFamily(model),
+      tiered: /-tiered(?:-|$)/.test(model),
+    };
+  }
+
+  const parsed = parseModelId(model);
+  const variants = spellingsFor(parsed.base);
+  const tiered = parsed.tiered;
+  const suffix = layerSuffix(tiered);
+  const explicitEffort = request.effort ?? request.bodyEffort;
+  if (explicitEffort !== undefined && !KNOWN_EFFORTS.has(explicitEffort)) {
+    unsupportedEffort(model, explicitEffort);
+  }
+  const effectiveEffort = parsed.effort ?? explicitEffort;
+
+  if (effectiveEffort !== undefined) {
+    if (!KNOWN_EFFORTS.has(effectiveEffort)) {
+      unsupportedEffort(model, effectiveEffort);
+    }
+    for (const variant of variants) {
+      const candidate = `${variant}${suffix}-${effectiveEffort}`;
+      const entry = catalog.routable[candidate];
+      if (entry) {
+        return {
+          requestedModel: model,
+          upstreamModel: candidate,
+          exact: false,
+          family: entry.family ?? modelFamily(candidate),
+          effort: effectiveEffort,
+          tiered,
+        };
+      }
+    }
+    if (explicitEffort !== undefined && familyExistsInLayer(catalog, variants, tiered)) {
+      unsupportedEffort(model, effectiveEffort);
+    }
+    unavailable(model);
+  }
+
+  for (const variant of variants) {
+    const bareCandidate = `${variant}${suffix}`;
+    const bareEntry = catalog.routable[bareCandidate];
+    if (bareEntry) {
+      return {
+        requestedModel: model,
+        upstreamModel: bareCandidate,
+        exact: false,
+        family: bareEntry.family ?? modelFamily(bareCandidate),
+        tiered,
+      };
+    }
+  }
+
+  for (const effort of DEFAULT_EFFORT_ORDER) {
+    for (const variant of variants) {
+      const candidate = `${variant}${suffix}-${effort}`;
+      const entry = catalog.routable[candidate];
+      if (entry) {
+        return {
+          requestedModel: model,
+          upstreamModel: candidate,
+          exact: false,
+          family: entry.family ?? modelFamily(candidate),
+          effort,
+          tiered,
+        };
+      }
+    }
+  }
+
+  unavailable(model);
 }
