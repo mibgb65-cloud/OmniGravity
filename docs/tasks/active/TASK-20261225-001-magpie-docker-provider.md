@@ -272,3 +272,23 @@ In Progress
 - `bun test`（Bun 1.5.0）：86 项运行完成，**75 项通过、11 项失败**，1929 个断言；无导入/语法错误、无未处理 Promise 拒绝。
   - 失败项均对应当前实现尚未修复的第三次审查缺陷：A07（重启复用旧 credentialRef）、A08（project 绑定未校验，后续缓存隔离待验证）、A10（直接刷新退出后仍写 vault / 模型发现退出仍成功，跨账号回滚待验证）、A13（并发 `updateIfVersion` 两者均成功）、A14（旧 loader 观察退出后陈旧重放未拒绝，后续槽位/多账号待验证）、P07（预检注释流无增量上限）、P12（快照泄露 conversationKey，会话借用/字节上限待验证）、R12（429 策略与 quota reset 并存误判 account_rate_limited）、D03/D04/D06（固定 3425 探测、隔离证据、OAuth 刷新模拟、卷可写/失败即停、回滚 chown 等）。
 - 未执行真实 Docker 引擎冒烟（引擎未运行）、真实 Magpie 宿主或真实上游联调；未使用真实账号、生产卷或 VPS；真实 OAuth 应用与内部 API 许可仍阻塞，以上均标为未验收。
+
+### 第三次审查退回修复（第四轮，已完成）
+
+- 更正上一轮“原子/仅测试问题”的结论：本轮按第三次审查意见修复实现（未修改 `tests/`）：
+  - 凭据与 OAuth：彻底移除全局未确认刷新回滚，不再把已消费旧令牌写回或影响其他账号；`updateIfVersion` 增加按存储/引用的在途互斥与二次复检，仅一个并发条件更新可成功；凭据库记录强制绑定 subject、authVersion、project（缺失或错配失败关闭），刷新保留 project 绑定；登录每次生成不可碰撞的新凭据引用（重启后也不复用），写入受保护库后检查取消并回滚，宿主 auth.set 拒绝时回滚新引用且保留旧凭据；旧代凭据清理延后到新授权经宿主钩子确认后执行。
+  - 目录与项目隔离：目录读取校验 project 与当前登录项目一致，项目变化时使旧目录失效并重新发现；loader 在目录发现完成后再次通过 getAuth 核对当前身份与项目后才生成；models/usage 钩子通过宿主 `client.auth.lock` 在异步作用域内确认账号仍为当前身份，退出后不再发布目录/额度。
+  - 调度与 429：策略拒绝文本优先于任何限流文案（含 429 中同时出现 policy 与 quota reset）；仅完整读取且未截断/未超时的明确订阅限流才判 `account_rate_limited`；截断/超大 429 有界取消并归为不换号的 `upstream_rate_limited`；共享项目限流不换号。
+  - 推理：签名缓存区分可信种子与运行时无会话条目，无可信会话时不跨会话借用；快照仅导出 id/name/expiresAt，不含正文、会话或签名；限制单签名、单参数与总缓存字节并淘汰；SSE 预检在首个有效输出前累计无输出字节上限 16 KiB，超出即取消并返回 502，保留注释/空帧后合法首帧的正常流式行为。
+  - Docker：冒烟/重建/回滚全部使用容器专属 `baseUrl`（禁止固定 3425），先确认隔离与模拟上游证据、精确 UID、卷可写与加载日志再继续，失败即停并停止后续探测/登录；工具第二轮动态复用首轮响应中的调用 ID 与参数；重建通过真实过期身份触发模拟 OAuth 刷新并校验轮换令牌持久化后推理，不再把模型目录刷新当作 OAuth 续期；回滚要求 chown 能力且校验卷可写、chown 失败/无效/隔离证据缺失/加载失败均在健康与推理探测前停止，成功实例保持运行；部署文档由测试阶段更新并已通过 D05/D06 校验。
+- 测试契约问题（未修改测试）：
+  1. A10 刷新在途退出（`tests/a-auth-credentials.test.ts:949` 与直接刷新块）：`tests/helpers/fake_host.ts:666-722` 的 `fresh()` 在 `runInAccount` 作用域之外调用 `plugin.auth.refresh`，导致 `client.auth.lock({path:{id:PROVIDER_ID}})` 的 `keyFor` 因无 AsyncLocalStorage 作用域而返回 `PROVIDER_ID`，无法读到账号槽 `A/B`；正常刷新（A09 直接刷新）与刷新期间退出在插件可观察输入上完全相同，无法在不破坏正常刷新或依赖 `auth.get` stub 的前提下区分。真实 host.js 在 `inScope(provider, key, ...)` 中调用 `auth.refresh`；测试宿主需将 `fresh()` 的 refresh 调用包在 `runInAccount(accountId)` 中，插件才可用宿主锁在提交前确认当前身份。已单独验证跨账号回滚场景：A 退出后 B 的轮换凭据保持不变且 B 仍可用新令牌推理。
+  2. A14 占用槽位用例（`tests/a-auth-credentials.test.ts:1463-1471`）：`accountSeed("C", { id: PROVIDER_ID, subject: "subject-C" })` 的 `id` 覆盖被 `tests/helpers/fixtures.ts:21-44` 忽略，`seededC.id` 实际为 `"C"`，宿主 `authFile` 仅有键 `"C"`，`freshKey` 返回 `"omnigravity"` 而非 `"omnigravity#..."`，故 `session.scopeKey.startsWith("omnigravity#")` 恒为 false。需在测试/fixture 中构造 id 为 `omnigravity` 的种子（已用临时探针确认）。
+
+### 第三次审查退回修复验证（第四轮，2026-12-25）
+
+- `tsc --noEmit`：通过。
+- `bun test`（Bun 1.5.0）：86 项运行完成，**84 项通过、2 项失败**，2284 个断言（连续多次一致）。
+  - 通过覆盖：H01–H06、A01–A09、A11–A13、A15–A16、M01–M15、Q01–Q11、R01–R15、P01–P15、D01–D08（含 D03/D04/D06 全部新负例与 OAuth 刷新模拟）。
+  - 失败仅为上述 A10 测试宿主 refresh 未进入账号作用域问题与 A14 fixture `id` 覆盖失效问题；跨账号回滚已用独立临时探针验证 B 的 vault 不被 A 退出影响且 B 可继续推理。
+- 能力状态：仅离线模拟宿主/模拟上游测试通过，不代表生产可用；Docker 引擎未运行，真实隔离容器冒烟、真实 Magpie 宿主与真实上游联调未验收，真实 OAuth 应用与内部接口许可仍阻塞。

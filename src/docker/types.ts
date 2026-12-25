@@ -20,9 +20,17 @@ export interface ContainerExecResult {
 
 export interface ContainerHandle {
   id: string;
+  baseUrl?: string;
   exec(command: string[]): Promise<ContainerExecResult>;
   logs(): Promise<string>;
   stop(): Promise<void>;
+}
+
+export interface ContainerEvidence {
+  isolated: boolean;
+  simulatedUpstream: boolean;
+  externalTraffic: string[];
+  externalDependencies: string[];
 }
 
 export interface DockerAdapter {
@@ -42,6 +50,7 @@ export interface DockerAdapter {
   backupVolume?(name: string, id: string): Promise<void>;
   restoreVolume?(name: string, backupId: string): Promise<void>;
   chownVolume?(name: string, uid: number): Promise<void>;
+  containerEvidence?(containerId: string): Promise<ContainerEvidence | undefined>;
 }
 
 export interface DockerSmokePlan {

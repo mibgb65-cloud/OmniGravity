@@ -26,6 +26,17 @@ function requireProtected(store: SecretStore): void {
   }
 }
 
+const updatesInFlight = new WeakMap<SecretStore, Set<string>>();
+
+function inFlightFor(store: SecretStore): Set<string> {
+  let set = updatesInFlight.get(store);
+  if (!set) {
+    set = new Set<string>();
+    updatesInFlight.set(store, set);
+  }
+  return set;
+}
+
 export function createCredentialVault(store: SecretStore | undefined): CredentialVault {
   return {
     async save(ref: string, secret: SecretRecord, expectedAuthVersion?: string): Promise<void> {
@@ -82,41 +93,48 @@ export function createCredentialVault(store: SecretStore | undefined): Credentia
     async updateIfVersion(ref: string, expectedAuthVersion: string, secret: SecretRecord): Promise<boolean> {
       const target = requireStore(store);
       requireProtected(target);
-      let current: SecretRecord | null;
+      const inFlight = inFlightFor(target);
+      if (inFlight.has(ref)) return false;
+      inFlight.add(ref);
       try {
-        current = await target.get(ref);
-      } catch {
-        throw failure("credential_store_unavailable", 503, "凭据存储不可用 (secret store unavailable)");
-      }
-      if (!current) return false;
-      if (typeof current.authVersion === "string" && current.authVersion !== expectedAuthVersion) {
-        return false;
-      }
-      // Re-read immediately before writing so a concurrent replacement with a
-      // different auth version or token is detected instead of overwritten.
-      let confirm: SecretRecord | null;
-      try {
-        confirm = await target.get(ref);
-      } catch {
-        throw failure("credential_store_unavailable", 503, "凭据存储不可用 (secret store unavailable)");
-      }
-      if (!confirm) return false;
-      if (typeof confirm.authVersion === "string" && confirm.authVersion !== expectedAuthVersion) {
-        return false;
-      }
-      if (confirm.accessToken !== current.accessToken || confirm.refreshToken !== current.refreshToken) {
-        return false;
-      }
-      const value: SecretRecord = { ...secret, authVersion: expectedAuthVersion };
-      try {
-        await target.put(ref, value);
-      } catch (error) {
-        if (error instanceof Error && /read-only|readonly|refus/i.test(error.message)) {
-          throw failure("credential_store_readonly", 503, "凭据存储只读或被拒绝写入 (secret store readonly)");
+        let current: SecretRecord | null;
+        try {
+          current = await target.get(ref);
+        } catch {
+          throw failure("credential_store_unavailable", 503, "凭据存储不可用 (secret store unavailable)");
         }
-        throw failure("credential_store_write_failed", 503, "凭据存储写入失败 (secret store write failed)");
+        if (!current) return false;
+        if (typeof current.authVersion === "string" && current.authVersion !== expectedAuthVersion) {
+          return false;
+        }
+        // Re-read immediately before writing so a concurrent replacement with a
+        // different auth version or token is detected instead of overwritten.
+        let confirm: SecretRecord | null;
+        try {
+          confirm = await target.get(ref);
+        } catch {
+          throw failure("credential_store_unavailable", 503, "凭据存储不可用 (secret store unavailable)");
+        }
+        if (!confirm) return false;
+        if (typeof confirm.authVersion === "string" && confirm.authVersion !== expectedAuthVersion) {
+          return false;
+        }
+        if (confirm.accessToken !== current.accessToken || confirm.refreshToken !== current.refreshToken) {
+          return false;
+        }
+        const value: SecretRecord = { ...secret, authVersion: expectedAuthVersion };
+        try {
+          await target.put(ref, value);
+        } catch (error) {
+          if (error instanceof Error && /read-only|readonly|refus/i.test(error.message)) {
+            throw failure("credential_store_readonly", 503, "凭据存储只读或被拒绝写入 (secret store readonly)");
+          }
+          throw failure("credential_store_write_failed", 503, "凭据存储写入失败 (secret store write failed)");
+        }
+        return true;
+      } finally {
+        inFlight.delete(ref);
       }
-      return true;
     },
 
     async exists(ref: string): Promise<boolean> {

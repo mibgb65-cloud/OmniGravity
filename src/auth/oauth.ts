@@ -353,10 +353,8 @@ export async function completeAuthorization(input: {
         ? input.existingAccount
         : input.resolveExisting?.(subject);
     const authVersion = existing?.authVersion ? bumpVersion(existing.authVersion) : "v1";
-    const credentialRef =
-      authVersion === "v1" && !existing?.authVersion
-        ? `og-cred-${subject}`
-        : `og-cred-${subject}-${authVersion}`;
+    const refNonce = Buffer.from(runtime.randomBytes(8)).toString("base64url");
+    const credentialRef = `og-cred-${subject}-${authVersion}-${refNonce}`;
     const accountId = existing?.accountId ?? subject;
     if (input.signal?.aborted) {
       return { type: "failed", error: "授权已取消 (cancelled)", code: "cancelled", cancelled: true };
@@ -383,11 +381,20 @@ export async function completeAuthorization(input: {
           expiresAt,
           subject,
           email,
+          project,
         },
         authVersion,
       );
     } catch (error) {
       return failureResult(error);
+    }
+    if (input.signal?.aborted) {
+      try {
+        await vault.remove(credentialRef);
+      } catch {
+        // rollback is best-effort
+      }
+      return { type: "failed", error: "授权已取消 (cancelled)", code: "cancelled", cancelled: true };
     }
     if (input.afterPersist) {
       try {

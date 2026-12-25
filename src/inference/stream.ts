@@ -15,6 +15,7 @@ export interface TransformSseOptions {
 
 const DEFAULT_MAX_LINE_BYTES = 2 * 1024 * 1024;
 const MAX_JSON_BYTES = 8 * 1024 * 1024;
+const MAX_PREFLIGHT_BYTES = 16 * 1024;
 
 function invalidUpstream(message: string): never {
   throw failure("invalid_upstream_response", 502, `上游响应无效 invalid upstream response: ${message}`);
@@ -277,6 +278,7 @@ export async function preflightUpstreamSse(
   let failureError: unknown;
   let readError: unknown;
   let timedOut = false;
+  let preflightBytes = 0;
   let rejectDeadline: ((reason: unknown) => void) | undefined;
   const deadline = new Promise<never>((_, reject) => {
     rejectDeadline = reject;
@@ -337,6 +339,15 @@ export async function preflightUpstreamSse(
             break;
           }
           if (outputs.length > 0) break;
+          preflightBytes += value.byteLength;
+          if (preflightBytes > MAX_PREFLIGHT_BYTES) {
+            failureError = failure(
+              "invalid_upstream_response",
+              502,
+              "上游响应无效 invalid upstream response: preflight stream too large",
+            );
+            break;
+          }
         } catch (error) {
           failureError = error;
           break;

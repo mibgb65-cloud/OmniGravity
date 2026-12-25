@@ -40,9 +40,14 @@ interface StoredSignature {
   signature: string;
   expiresAt?: number;
   conversationKey?: string;
+  trustedSeed?: boolean;
+  chars: number;
 }
 
 const MAX_SIGNATURES = 256;
+const MAX_SIGNATURE_CHARS = 32 * 1024;
+const MAX_ARGS_CHARS = 128 * 1024;
+const MAX_CACHE_CHARS = 512 * 1024;
 const WILDCARD_CONVERSATION = "*";
 
 function canonicalize(value: unknown): string {
@@ -93,9 +98,13 @@ export function signatureConversationKey(
 export class SignatureStore {
   private readonly entries = new Map<string, StoredSignature>();
   private latestNow: number | undefined;
+  private totalChars = 0;
 
   constructor(initial?: SignatureSeed[]) {
     for (const seed of initial ?? []) {
+      const args = seed.args ?? {};
+      const chars =
+        seed.signature.length + canonicalize(args).length + seed.id.length + seed.name.length + (seed.conversationKey?.length ?? 0);
       this.entries.set(entryKey(seed.accountKey, seed.model, seed.conversationKey, seed.id), {
         accountKey: seed.accountKey,
         model: seed.model,
@@ -105,17 +114,46 @@ export class SignatureStore {
         signature: seed.signature,
         ...(seed.expiresAt !== undefined ? { expiresAt: seed.expiresAt } : {}),
         ...(seed.conversationKey !== undefined ? { conversationKey: seed.conversationKey } : {}),
+        ...(seed.conversationKey === undefined ? { trustedSeed: true } : {}),
+        chars,
       });
+      this.totalChars += chars;
+    }
+    this.evict();
+  }
+
+  private deleteKey(key: string): void {
+    const existing = this.entries.get(key);
+    if (!existing) return;
+    this.entries.delete(key);
+    this.totalChars = Math.max(0, this.totalChars - existing.chars);
+  }
+
+  private evict(): void {
+    while (this.entries.size > MAX_SIGNATURES || this.totalChars > MAX_CACHE_CHARS) {
+      const oldest = this.entries.keys().next();
+      if (oldest.done) break;
+      this.deleteKey(oldest.value);
     }
   }
 
   remember(accountKey: string, model: string, calls: ToolCallInput[], options: RememberOptions = {}): void {
     for (const call of calls) {
       if (!call || typeof call.signature !== "string" || call.signature.length === 0) continue;
+      if (call.signature.length > MAX_SIGNATURE_CHARS) continue;
       if (!call.id || !call.name) continue;
       const args = call.args !== undefined ? call.args : safeParseArgs(call.arguments);
+      const serializedArgs = canonicalize(args ?? {});
+      if (serializedArgs.length > MAX_ARGS_CHARS) continue;
       const key = entryKey(accountKey, model, options.conversationKey, call.id);
-      this.entries.delete(key);
+      this.deleteKey(key);
+      const chars =
+        call.signature.length +
+        serializedArgs.length +
+        call.id.length +
+        call.name.length +
+        (options.conversationKey?.length ?? 0);
+      if (chars > MAX_CACHE_CHARS) continue;
       this.entries.set(key, {
         accountKey,
         model,
@@ -125,12 +163,10 @@ export class SignatureStore {
         signature: call.signature,
         ...(options.expiresAt !== undefined ? { expiresAt: options.expiresAt } : {}),
         ...(options.conversationKey !== undefined ? { conversationKey: options.conversationKey } : {}),
+        chars,
       });
-      while (this.entries.size > MAX_SIGNATURES) {
-        const oldest = this.entries.keys().next();
-        if (oldest.done) break;
-        this.entries.delete(oldest.value);
-      }
+      this.totalChars += chars;
+      this.evict();
     }
   }
 
@@ -151,7 +187,8 @@ export class SignatureStore {
     if (conversationKey !== undefined) {
       entry = this.entries.get(entryKey(accountKey, model, conversationKey, call.id));
       if (!entry) {
-        entry = this.entries.get(entryKey(accountKey, model, undefined, call.id));
+        const wildcard = this.entries.get(entryKey(accountKey, model, undefined, call.id));
+        if (wildcard?.trustedSeed) entry = wildcard;
       }
     } else {
       entry = this.entries.get(entryKey(accountKey, model, undefined, call.id));
@@ -176,30 +213,28 @@ export class SignatureStore {
         entry.accountKey.startsWith(`${accountId}:`) ||
         entry.accountKey.startsWith(`${accountId}|`)
       ) {
-        this.entries.delete(key);
+        this.deleteKey(key);
       }
     }
   }
 
   invalidateAll(): void {
     this.entries.clear();
+    this.totalChars = 0;
   }
 
   snapshot(): unknown {
     if (this.latestNow !== undefined) {
       for (const [key, entry] of Array.from(this.entries.entries())) {
         if (entry.expiresAt !== undefined && entry.expiresAt <= this.latestNow) {
-          this.entries.delete(key);
+          this.deleteKey(key);
         }
       }
     }
     return Array.from(this.entries.values()).map((entry) => ({
-      accountKey: entry.accountKey,
-      model: entry.model,
       id: entry.id,
       name: entry.name,
       ...(entry.expiresAt !== undefined ? { expiresAt: entry.expiresAt } : {}),
-      ...(entry.conversationKey !== undefined ? { conversationKey: entry.conversationKey } : {}),
     }));
   }
 }

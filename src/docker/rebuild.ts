@@ -1,4 +1,4 @@
-import type { DockerAdapter, RebuildReport } from "./types";
+import type { ContainerEvidence, DockerAdapter, RebuildReport } from "./types";
 
 export interface RebuildCheckOptions {
   image: string;
@@ -23,27 +23,38 @@ function deepEqual(left: unknown, right: unknown): boolean {
   return leftKeys.every((key, index) => key === rightKeys[index] && deepEqual(leftRecord[key], rightRecord[key]));
 }
 
-function omnigravityEntries(authJson: unknown): unknown[] {
+function omnigravityEntries(authJson: unknown): Array<{ key: string; value: Record<string, unknown> }> {
   if (!authJson || typeof authJson !== "object" || Array.isArray(authJson)) return [];
   const record = authJson as Record<string, unknown>;
-  const out: unknown[] = [];
+  const out: Array<{ key: string; value: Record<string, unknown> }> = [];
   for (const [key, value] of Object.entries(record)) {
     if (key === "omnigravity" || key.startsWith("omnigravity#")) {
-      out.push(value);
+      if (value && typeof value === "object" && !Array.isArray(value)) {
+        out.push({ key, value: value as Record<string, unknown> });
+      }
     }
   }
   if (record.omnigravity && typeof record.omnigravity === "object" && !Array.isArray(record.omnigravity)) {
-    out.push(...Object.values(record.omnigravity as Record<string, unknown>));
+    for (const [key, value] of Object.entries(record.omnigravity as Record<string, unknown>)) {
+      if (value && typeof value === "object" && !Array.isArray(value)) {
+        out.push({ key, value: value as Record<string, unknown> });
+      }
+    }
   }
   return out;
 }
 
 function identityMatches(authJson: unknown, expected: string): boolean {
+  return omnigravityEntries(authJson).some((entry) => entry.value.subject === expected);
+}
+
+function credentialRefFor(authJson: unknown, expected: string): string | undefined {
   for (const entry of omnigravityEntries(authJson)) {
-    if (!entry || typeof entry !== "object" || Array.isArray(entry)) continue;
-    if ((entry as Record<string, unknown>).subject === expected) return true;
+    if (entry.value.subject === expected && typeof entry.value.credentialRef === "string") {
+      return entry.value.credentialRef;
+    }
   }
-  return false;
+  return undefined;
 }
 
 function parseJson(text: string): unknown {
@@ -54,12 +65,25 @@ function parseJson(text: string): unknown {
   }
 }
 
+interface VaultToken {
+  accessToken?: string;
+  refreshToken?: string;
+  expiresAt?: number;
+}
+
+function vaultTokenFor(vaultJson: unknown, ref: string | undefined): VaultToken | undefined {
+  if (!ref || !vaultJson || typeof vaultJson !== "object" || Array.isArray(vaultJson)) return undefined;
+  const value = (vaultJson as Record<string, unknown>)[ref];
+  if (!value || typeof value !== "object" || Array.isArray(value)) return undefined;
+  return value as VaultToken;
+}
+
 export async function runContainerRebuildCheck(
   options: RebuildCheckOptions,
   adapter: DockerAdapter,
 ): Promise<RebuildReport> {
   const checks: RebuildReport["checks"] = [];
-  const externalDependencies: string[] = [];
+  let externalDependencies: string[] = [];
   const mounts = [
     { source: options.pluginDir, target: "/plugins/omnigravity", readOnly: true },
     { source: options.volumeName, target: "/config", readOnly: false },
@@ -71,6 +95,34 @@ export async function runContainerRebuildCheck(
 
   const second = await adapter.runContainer({ image: options.image, mounts, privileged: false, user: "65532:65532" });
   try {
+    const baseUrl = second.baseUrl;
+    let evidence: ContainerEvidence | undefined;
+    if (typeof adapter.containerEvidence === "function") {
+      try {
+        evidence = await adapter.containerEvidence(second.id);
+      } catch {
+        evidence = undefined;
+      }
+    }
+    if (evidence) externalDependencies = [...evidence.externalDependencies];
+    const evidenceOk =
+      Boolean(evidence) &&
+      evidence?.isolated === true &&
+      evidence?.simulatedUpstream === true &&
+      (evidence?.externalTraffic?.length ?? 1) === 0;
+    checks.push({ name: "isolation-evidence", ok: evidenceOk });
+    if (!evidenceOk || !baseUrl) {
+      return {
+        ok: false,
+        settingsRestored: false,
+        identityRestored: false,
+        refreshWorked: false,
+        inferenceWorked: false,
+        externalDependencies,
+        checks,
+      };
+    }
+
     const volumeResult = await second.exec(["ls", "-ld", "/config"]);
     const writableResult = await second.exec(["test", "-w", "/config/magpie"]);
     const volumeOk = volumeResult.code === 0 && writableResult.code === 0;
@@ -92,11 +144,27 @@ export async function runContainerRebuildCheck(
       (options.expectedIdentity === undefined || identityMatches(identityJson, options.expectedIdentity));
     checks.push({ name: "identity-restored", ok: identityRestored });
 
-    const refreshResult = await second.exec(["/magpie", "provider", "refresh", "omnigravity"]);
-    const refreshWorked = refreshResult.code === 0 && refreshResult.stdout.includes("refreshed");
-    checks.push({ name: "refresh-worked", ok: refreshWorked });
+    if (!volumeOk || !settingsRestored || !identityRestored) {
+      return {
+        ok: false,
+        settingsRestored,
+        identityRestored,
+        refreshWorked: false,
+        inferenceWorked: false,
+        externalDependencies,
+        checks,
+      };
+    }
 
-    const inferenceProbe = await adapter.probeHttp("http://127.0.0.1:3425/v1/chat/completions", {
+    const ref = options.expectedIdentity
+      ? credentialRefFor(identityJson, options.expectedIdentity)
+      : omnigravityEntries(identityJson)[0]?.value.credentialRef;
+    const credentialRef = typeof ref === "string" ? ref : undefined;
+    const vaultBeforeResult = await second.exec(["cat", "/config/magpie/oauth-vault.json"]);
+    const vaultBefore = vaultBeforeResult.code === 0 ? parseJson(vaultBeforeResult.stdout) : undefined;
+    const oldToken = vaultTokenFor(vaultBefore, credentialRef);
+
+    const inferenceProbe = await adapter.probeHttp(`${baseUrl}/v1/chat/completions`, {
       method: "POST",
       headers: { "content-type": "application/json" },
       body: JSON.stringify({
@@ -116,12 +184,23 @@ export async function runContainerRebuildCheck(
     const inferenceWorked = inferenceProbe.status === 200 && choices.length > 0;
     checks.push({ name: "inference-worked", ok: inferenceWorked });
 
+    const vaultAfterResult = await second.exec(["cat", "/config/magpie/oauth-vault.json"]);
+    const vaultAfter = vaultAfterResult.code === 0 ? parseJson(vaultAfterResult.stdout) : undefined;
+    const newToken = vaultTokenFor(vaultAfter, credentialRef);
+    const refreshWorked = Boolean(
+      oldToken &&
+        newToken &&
+        typeof oldToken.accessToken === "string" &&
+        typeof newToken.accessToken === "string" &&
+        newToken.accessToken !== oldToken.accessToken &&
+        typeof oldToken.refreshToken === "string" &&
+        typeof newToken.refreshToken === "string" &&
+        newToken.refreshToken !== oldToken.refreshToken,
+    );
+    checks.push({ name: "refresh-worked", ok: refreshWorked });
+
     const ok =
-      settingsRestored &&
-      identityRestored &&
-      refreshWorked &&
-      inferenceWorked &&
-      checks.every((check) => check.ok);
+      volumeOk && settingsRestored && identityRestored && refreshWorked && inferenceWorked && checks.every((check) => check.ok);
     return {
       ok,
       settingsRestored,
