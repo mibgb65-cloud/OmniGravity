@@ -10,6 +10,8 @@
   },
   "scripts": {
     "test": "bun test",
+    "test:docker": "bun tests/docker-smoke.ts",
+    "test:host": "bun tests/host-smoke.ts",
     "typecheck": "tsc --noEmit",
     "verify": "npm run typecheck && npm run test"
   },

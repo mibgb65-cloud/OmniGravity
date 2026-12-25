@@ -24,6 +24,7 @@ export interface ParseResponseOptions {
   model: string;
   family?: string;
   now?: number;
+  privateTools?: boolean;
   onToolCalls?: (calls: ToolCallInput[]) => void;
 }
 
@@ -34,6 +35,7 @@ export interface ResponseAssemblerOptions {
   id?: string;
   maxTextBytes?: number;
   maxCalls?: number;
+  privateTools?: boolean;
   onToolCalls?: (calls: unknown[]) => void;
 }
 
@@ -156,6 +158,7 @@ interface AccumulatorState {
   maxCalls: number;
   calls: BuiltCall[];
   seenIds: Set<string>;
+  privateTools?: boolean;
   callCounter: number;
   pendingSignature?: string;
   model: string;
@@ -190,7 +193,8 @@ function processPart(state: AccumulatorState, part: unknown, delta: { text: stri
     if (rawArgs !== undefined && rawArgs !== null && !isPlainObject(rawArgs)) invalid("functionCall args is not an object");
     const args: Record<string, unknown> = isPlainObject(rawArgs) ? rawArgs : {};
     if (state.calls.length + 1 > state.maxCalls) invalid("too many tool calls");
-    const id = assignCallId(state, rawCall.id);
+    // 原生网关的会话标签本身不是认证凭证，工具 ID 另用不可预测的随机值。
+    const id = state.privateTools ? `call_${crypto.randomUUID()}` : assignCallId(state, rawCall.id);
     const signature =
       typeof part.thoughtSignature === "string" && part.thoughtSignature.length > 0
         ? part.thoughtSignature
@@ -201,7 +205,7 @@ function processPart(state: AccumulatorState, part: unknown, delta: { text: stri
       type: "function",
       function: { name, arguments: JSON.stringify(args) },
     };
-    if (signature !== undefined) {
+    if (!state.privateTools && signature !== undefined) {
       call.extra_content = { google: { thought_signature: signature } };
     }
     const info: ToolCallInput = {
@@ -241,7 +245,7 @@ function finalizePendingSignature(state: AccumulatorState): void {
     const built = state.calls[index];
     if (built.info.signature === undefined) {
       built.info.signature = state.pendingSignature;
-      built.call.extra_content = { google: { thought_signature: state.pendingSignature } };
+      if (!state.privateTools) built.call.extra_content = { google: { thought_signature: state.pendingSignature } };
       break;
     }
   }
@@ -275,6 +279,7 @@ export function parseGenerateResponse(raw: unknown, options: ParseResponseOption
     maxCalls: DEFAULT_MAX_CALLS,
     calls: [],
     seenIds: new Set(),
+    privateTools: options.privateTools,
     callCounter: 0,
     model: options.model,
   };
@@ -324,6 +329,7 @@ export function createResponseAssembler(options: ResponseAssemblerOptions): Resp
     maxCalls: options.maxCalls ?? DEFAULT_MAX_CALLS,
     calls: [],
     seenIds: new Set(),
+    privateTools: options.privateTools,
     callCounter: 0,
     model: options.model,
   };

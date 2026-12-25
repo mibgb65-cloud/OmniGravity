@@ -1,5 +1,5 @@
+import { isolatedRun, isolationOK, pluginLoaded } from "./isolation";
 import type {
-  ContainerEvidence,
   ContainerHandle,
   DockerAdapter,
   DockerSmokeCheck,
@@ -34,33 +34,6 @@ function chatBody(extra: Record<string, unknown>): string {
   });
 }
 
-async function collectEvidence(
-  adapter: DockerAdapter,
-  containerId: string,
-): Promise<{ evidence?: ContainerEvidence; checks: DockerSmokeCheck[] }> {
-  const checks: DockerSmokeCheck[] = [];
-  if (typeof adapter.containerEvidence !== "function") {
-    checks.push({ name: "isolation-evidence", ok: false, detail: "adapter cannot report isolation evidence" });
-    checks.push({ name: "isolation-simulated-upstream", ok: false });
-    checks.push({ name: "isolation-external-traffic", ok: false });
-    return { checks };
-  }
-  let evidence: ContainerEvidence | undefined;
-  try {
-    evidence = await adapter.containerEvidence(containerId);
-  } catch {
-    evidence = undefined;
-  }
-  const present = Boolean(evidence);
-  checks.push({ name: "isolation-evidence", ok: present, detail: present ? "reported" : "missing" });
-  checks.push({ name: "isolation-simulated-upstream", ok: evidence?.simulatedUpstream === true });
-  checks.push({
-    name: "isolation-external-traffic",
-    ok: present && evidence?.isolated === true && (evidence?.externalTraffic?.length ?? 1) === 0,
-  });
-  return { evidence, checks };
-}
-
 export async function runDockerSmoke(plan: DockerSmokePlan, adapter: DockerAdapter): Promise<DockerSmokeReport> {
   const checks: DockerSmokeCheck[] = [];
   const externalTraffic: string[] = [];
@@ -93,7 +66,10 @@ export async function runDockerSmoke(plan: DockerSmokePlan, adapter: DockerAdapt
     digest = info.digest;
     checks.push({ name: "image-digest", ok: Boolean(info.digest), detail: info.digest });
 
+    if (!digest || !/^ghcr\.io\/yetone\/magpie:\d+\.\d+\.\d+$/.test(plan.image)) return finish(false, {}, "需要固定镜像");
+    const isolation = isolatedRun();
     container = await adapter.runContainer({
+      ...isolation,
       image: plan.image,
       mounts: [
         { source: plan.pluginMount.source, target: plan.pluginMount.target, readOnly: true },
@@ -108,10 +84,17 @@ export async function runDockerSmoke(plan: DockerSmokePlan, adapter: DockerAdapt
       return await finish(false, {}, "隔离冒烟无法确认容器专属端点 (smoke blocked)");
     }
 
-    const logs = await container.logs();
-    const loadOk = /OmniGravity loaded/i.test(logs);
-    checks.push({ name: "plugin-load", ok: loadOk });
-    if (!loadOk) return await finish(false, {}, "插件加载失败 smoke blocked");
+    const verify = async () => {
+      const evidence = await adapter.containerEvidence?.(container!.id);
+      if (evidence?.externalTraffic) externalTraffic.push(...evidence.externalTraffic);
+      const ok = isolationOK(container!, evidence, isolation.network, plan.configVolume.name);
+      checks.push({ name: "isolation-evidence", ok });
+      return ok;
+    };
+    if (!await verify()) return finish(false, {}, "隔离证据缺失或 UID/端口错误 smoke blocked");
+    const started = await container.exec(["/magpie", "healthcheck"]);
+    checks.push({ name: "startup-health", ok: started.code === 0 });
+    if (started.code !== 0) return finish(false, {}, "启动健康检查失败");
 
     const uidResult = await container.exec(["id", "-u"]);
     const uidOk = uidResult.code === 0 && uidResult.stdout.trim() === String(plan.runAsUid);
@@ -128,18 +111,15 @@ export async function runDockerSmoke(plan: DockerSmokePlan, adapter: DockerAdapt
     checks.push({ name: "volume-writable", ok: writableOk });
     if (!writableOk) return await finish(false, {}, "持久卷不可写 smoke blocked");
 
-    const evidenceResult = await collectEvidence(adapter, container.id);
-    checks.push(...evidenceResult.checks);
-    if (evidenceResult.evidence?.externalTraffic) externalTraffic.push(...evidenceResult.evidence.externalTraffic);
-    const evidenceOk = evidenceResult.checks.every((check) => check.ok);
-    if (!evidenceOk) return await finish(false, {}, "隔离或模拟上游证据不足 smoke blocked");
-
     const addResult = await container.exec(["/magpie", "plugin", "add", "/plugins/omnigravity"]);
     const addOk = addResult.code === 0;
     checks.push({ name: "plugin-add", ok: addOk });
     if (!addOk) return await finish(false, {}, "插件注册失败 smoke blocked");
 
-    const loginResult = await container.exec(["/magpie", "plugin", "login", "omnigravity"]);
+    const loadOk = await pluginLoaded(container);
+    checks.push({ name: "plugin-load", ok: loadOk });
+    if (!loadOk) return finish(false, {}, "插件加载失败 smoke blocked");
+    const loginResult = await container.exec(["/magpie", "plugin", "login", "omnigravity", "--no-open"]);
     const loginOk = loginResult.code === 0;
     checks.push({ name: "login", ok: loginOk });
     if (!loginOk) return await finish(false, {}, "登录失败 smoke blocked");
@@ -213,7 +193,9 @@ export async function runDockerSmoke(plan: DockerSmokePlan, adapter: DockerAdapt
       Boolean(firstCall) &&
       typeof firstCall?.id === "string" &&
       typeof firstFn?.name === "string" &&
-      typeof firstFn?.arguments === "string";
+      typeof firstFn?.arguments === "string" && firstFn.arguments.length <= 131072 &&
+      Boolean(parseJson(firstFn.arguments)) && firstCall.id.length > 0 && firstCall.id.length <= 256 &&
+      tools.some(tool => tool.function.name === firstFn.name);
     let round2Ok = false;
     if (round1Ok && firstCall && firstFn) {
       const callId = firstCall.id as string;
@@ -252,6 +234,7 @@ export async function runDockerSmoke(plan: DockerSmokePlan, adapter: DockerAdapt
       sse: sseOk,
       toolsTwoRounds: toolsOk,
     };
+    await verify();
     const ok = checks.every((check) => check.ok);
     return await finish(ok, steps);
   } catch {

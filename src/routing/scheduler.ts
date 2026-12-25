@@ -79,9 +79,9 @@ function tierOfPlan(plan: string | undefined): string | null {
   if (typeof plan !== "string") return null;
   const normalized = plan.trim().toLowerCase().replace(/\s+/g, " ");
   if (["ultra 20x", "ultra-20x", "ultra20x", "g1-ultra-tier"].includes(normalized)) return "ultra-20x";
-  if (["ultra 5x", "ultra-5x", "ultra5x", "g1-ultra-5x-tier"].includes(normalized)) return "ultra-5x";
+  if (["ultra 5x", "ultra-5x", "ultra5x", "g1-ultra-lite-tier", "g1-ultra-5x-tier"].includes(normalized)) return "ultra-5x";
   if (["pro", "g1-pro-tier"].includes(normalized)) return "pro";
-  if (["free", "free-tier"].includes(normalized)) return "free";
+  if (["free", "free-tier", "g1-free-tier"].includes(normalized)) return "free";
   return null;
 }
 

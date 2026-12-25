@@ -27,6 +27,12 @@ export interface ContainerHandle {
 }
 
 export interface ContainerEvidence {
+  containerId: string;
+  network: string;
+  volume: string;
+  loopbackPort: number;
+  pluginReadOnly: boolean;
+  uid: number;
   isolated: boolean;
   simulatedUpstream: boolean;
   externalTraffic: string[];
@@ -35,7 +41,16 @@ export interface ContainerEvidence {
 
 export interface DockerAdapter {
   inspectImage(image: string): Promise<DockerImageInfo>;
+  // 只能由隔离模拟端提供代次计数，禁止回传凭据、请求正文或原始配置文件。
+  mockObservation?(id: string): Promise<{
+    containerId: string; subject: string; settings: unknown;
+    generation: number; refreshes: number; usedGeneration: number;
+  }>;
   runContainer(input: {
+    name: string;
+    network: string;
+    internalNetwork: true;
+    publish: "127.0.0.1::3425";
     image: string;
     mounts: ContainerMount[];
     env?: Record<string, string>;
@@ -48,6 +63,7 @@ export interface DockerAdapter {
   probeHttp(url: string, init?: RequestInit): Promise<{ status: number; body?: string }>;
   createVolume?(name: string): Promise<void>;
   backupVolume?(name: string, id: string): Promise<void>;
+  // 必须独占创建新卷；目标已存在时拒绝，不得覆盖。
   restoreVolume?(name: string, backupId: string): Promise<void>;
   chownVolume?(name: string, uid: number): Promise<void>;
   containerEvidence?(containerId: string): Promise<ContainerEvidence | undefined>;

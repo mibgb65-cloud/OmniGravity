@@ -219,10 +219,11 @@ export function toUsageResult(snapshot: QuotaSnapshot, context: UsageContext): U
     for (const bucket of group.buckets) {
       const hasFraction = typeof bucket.remainingFraction === "number";
       let used: number | null = null;
-      let aside = false;
+      let aside = !groupModels?.length || !hasFraction;
       if (hasFraction) {
         const fraction = bucket.remainingFraction as number;
-        used = (1 - fraction) * 100;
+        // 极小正数在浮点减法中可能被舍入到 100%，不能变成耗尽证据。
+        used = fraction === 0 ? 100 : Math.min(99.99999999999999, (1 - fraction) * 100);
         if (fraction === 0) {
           if (!groupModels || groupModels.length === 0) aside = true;
           if (trustedResetAt(bucket, context.now) === null) aside = true;

@@ -4,11 +4,9 @@ export interface DockerSmokePlanOptions {
   image?: string;
   pluginDir?: string;
   volumeName?: string;
-  healthCheckUrl?: string;
 }
 
 export const DEFAULT_MAGPIE_IMAGE = "ghcr.io/yetone/magpie:0.1.7582";
-export const MAGPIE_HEALTH_URL = "http://127.0.0.1:3425/";
 export const MAGPIE_BUN_PATH = "/config/magpie/runtimes/bun/1.5.0/magpie-bun";
 
 export function createDockerSmokePlan(options: DockerSmokePlanOptions = {}): DockerSmokePlan {
@@ -20,13 +18,14 @@ export function createDockerSmokePlan(options: DockerSmokePlanOptions = {}): Doc
       readOnly: true,
     },
     configVolume: {
-      name: options.volumeName ?? "omnigravity-smoke-config",
+      name: options.volumeName ?? `omnigravity-smoke-${crypto.randomUUID()}`,
       target: "/config",
     },
     runAsUid: 65532,
-    healthCheckUrl: options.healthCheckUrl ?? MAGPIE_HEALTH_URL,
     steps: [
-      { id: "load", description: "以非 root UID 65532 启动固定镜像并只读挂载插件，确认 OmniGravity 加载", expect: "日志出现 OmniGravity loaded" },
+      { id: "start", description: "隔离启动并核验进程、UID、卷和端口", expect: "容器健康" },
+      { id: "register", description: "注册只读插件路径", expect: "plugin add 成功" },
+      { id: "load", description: "检查实际加载的 Provider", expect: "plugin list --json 列出 provides" },
       { id: "health", description: "检查宿主健康端点", expect: "HTTP 200 且 magpie.ok=true" },
       { id: "login", description: "通过宿主插件登录命令完成模拟授权", expect: "退出码为 0" },
       { id: "models", description: "通过宿主模型命令读取账号级模型", expect: "返回 omnigravity 模型" },

@@ -71,9 +71,10 @@ export interface SecretRecord {
 
 export interface SecretStore {
   readonly isProtected: boolean;
-  put(ref: string, value: SecretRecord): Promise<void>;
+  // 存储端必须将比较与写入/删除作为一次原子操作。
+  compareExchange(ref: string, expected: SecretRecord | null, next: SecretRecord | null): Promise<boolean>;
   get(ref: string): Promise<SecretRecord | null>;
-  delete(ref: string): Promise<void>;
+
 }
 
 export interface AuthCallbackSuccess {
@@ -322,11 +323,13 @@ export interface SchedulerResult {
 }
 
 export interface PluginHooks {
+  "chat.headers"?: (input: { sessionID: string; provider: { options: { fetch?: unknown } } }, out: { headers: Record<string, string> }) => void;
   config?: (cfg: ProviderConfig) => Promise<void> | void;
   auth?: {
     provider: string;
     methods: Array<Record<string, unknown>>;
     refresh?: (auth: AuthRecord, provider?: string) => Promise<Partial<AuthRecord> | undefined>;
+    keepAlive?: boolean;
     refreshLead?: number;
     loader?: (getAuth: () => Promise<AuthRecord>, provider?: unknown) => Promise<{
       apiKey: string;
@@ -339,6 +342,6 @@ export interface PluginHooks {
   };
   provider?: {
     id: string;
-    models?: (p: ProviderConfigEntry, ctx: { auth: AuthRecord; refresh?: boolean; signal?: AbortSignal }) => Promise<Record<string, ModelEntry>>;
+    models?: (p: ProviderConfigEntry, ctx: { auth: AuthRecord; local?: boolean; refresh?: boolean; signal?: AbortSignal }) => Promise<Record<string, ModelEntry>>;
   };
 }

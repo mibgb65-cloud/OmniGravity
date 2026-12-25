@@ -1,3 +1,4 @@
+import type { CredentialEnvelope } from "./auth/envelope";
 import { randomBytes as nodeRandomBytes } from "node:crypto";
 import { FIXED_ENDPOINTS, normalizePluginSettings } from "./config";
 import type { PluginSettings } from "./config";
@@ -34,7 +35,7 @@ export interface RuntimeDeps {
   now?: () => number;
   sleep?: (ms: number, signal?: AbortSignal) => Promise<void>;
   transport?: Transport;
-  secretStore?: SecretStore;
+  secretStore?: SecretStore | CredentialEnvelope;
   oauthApp?: OAuthAppConfig | null;
   oauthTimeoutMs?: number;
   endpoints?: Partial<EndpointSet>;
@@ -42,7 +43,7 @@ export interface RuntimeDeps {
   loopback?: LoopbackBinder;
   randomBytes?: (size: number) => Uint8Array;
   logger?: Logger;
-  host?: Partial<HostCapabilities>;
+  host?: HostCapabilities;
   docker?: DockerAdapter;
 }
 
@@ -50,7 +51,7 @@ export interface ResolvedRuntime {
   now: () => number;
   sleep: (ms: number, signal?: AbortSignal) => Promise<void>;
   transport: Transport;
-  secretStore?: SecretStore;
+  secretStore?: SecretStore | CredentialEnvelope;
   oauthApp: OAuthAppConfig | null;
   oauthTimeoutMs: number;
   endpoints: EndpointSet;
@@ -58,7 +59,7 @@ export interface ResolvedRuntime {
   loopback?: LoopbackBinder;
   randomBytes: (size: number) => Uint8Array;
   logger: Logger;
-  host?: Partial<HostCapabilities>;
+  host?: HostCapabilities;
   docker?: DockerAdapter;
 }
 

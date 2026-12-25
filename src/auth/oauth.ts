@@ -4,7 +4,7 @@ import { FIXED_ENDPOINTS } from "../config";
 import { failure, isPluginError } from "../errors";
 import type { AuthCallbackResult, AuthorizationSession } from "../types";
 import type { LoopbackBinder, LoopbackServer, ResolvedRuntime } from "../runtime";
-import { createCredentialVault } from "./credentials";
+import { CredentialEnvelope } from "./envelope";
 import { evaluateAuthorizationReadiness, REQUIRED_SCOPES } from "./permissions";
 
 export interface ExistingAuthorization {
@@ -34,8 +34,6 @@ export interface OAuthStartOptions {
   existingAccount?: ExistingAuthorization;
   accountKey?: string;
   resolveExisting?: (subject: string) => ExistingAuthorization | undefined;
-  afterPersist?: (record: AuthorizedRecord) => Promise<void> | void;
-  onAuthorized?: (record: AuthorizedRecord) => Promise<void> | void;
 }
 
 export interface TokenResult {
@@ -70,19 +68,10 @@ function failureResult(error: unknown): AuthCallbackResult {
 export function planForTier(tier: string | undefined): string {
   const normalized = (tier ?? "").trim().toLowerCase();
   if (normalized === "g1-ultra-tier" || normalized === "ultra-20x" || normalized === "ultra 20x") return "Ultra 20x";
-  if (normalized === "g1-ultra-5x-tier" || normalized === "ultra-5x" || normalized === "ultra 5x") return "Ultra 5x";
+  if (normalized === "g1-ultra-lite-tier" || normalized === "g1-ultra-5x-tier" || normalized === "ultra-5x" || normalized === "ultra 5x") return "Ultra 5x";
   if (normalized === "g1-pro-tier" || normalized === "pro") return "Pro";
-  if (normalized === "free-tier" || normalized === "free") return "Free";
+  if (normalized === "g1-free-tier" || normalized === "free-tier" || normalized === "free") return "Free";
   return tier && tier.trim().length > 0 ? tier.trim() : "Unknown";
-}
-
-function bumpVersion(previous: string): string {
-  const match = /^(.*?)(\d+)$/.exec(previous);
-  if (match) {
-    const next = Number.parseInt(match[2], 10) + 1;
-    return `${match[1]}${next}`;
-  }
-  return `${previous}.2`;
 }
 
 export function buildAuthorizationUrl(input: {
@@ -154,11 +143,29 @@ interface NodeLikeResponse {
 }
 
 async function safeJson(response: Response): Promise<Record<string, unknown> | null> {
+  const reader = response.body?.getReader();
+  if (!reader) return null;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const timeout = new Promise<never>((_, reject) => {
+    timer = setTimeout(() => reject(Error("timeout")), 15000);
+  });
   try {
-    const value = await response.json();
-    return value && typeof value === "object" && !Array.isArray(value) ? (value as Record<string, unknown>) : null;
+    const decoder = new TextDecoder("utf-8", { fatal: true });
+    let text = "", bytes = 0;
+    for (;;) {
+      const part = await Promise.race([reader.read(), timeout]);
+      if (part.done) break;
+      bytes += part.value.byteLength;
+      if (bytes > 1024 * 1024) return null;
+      text += decoder.decode(part.value, { stream: true });
+    }
+    const value = JSON.parse(text + decoder.decode());
+    return value && typeof value === "object" && !Array.isArray(value) ? value : null;
   } catch {
     return null;
+  } finally {
+    clearTimeout(timer);
+    void reader.cancel().catch(() => undefined);
   }
 }
 
@@ -174,8 +181,6 @@ export async function completeAuthorization(input: {
   existingSubject?: string;
   existingAuthVersion?: string;
   resolveExisting?: (subject: string) => ExistingAuthorization | undefined;
-  afterPersist?: (record: AuthorizedRecord) => Promise<void> | void;
-  onAuthorized?: (record: AuthorizedRecord) => Promise<void> | void;
 }): Promise<AuthCallbackResult> {
   const { runtime } = input;
   if (!input.code) {
@@ -352,9 +357,8 @@ export async function completeAuthorization(input: {
       input.existingAccount && (!input.existingAccount.subject || input.existingAccount.subject === subject)
         ? input.existingAccount
         : input.resolveExisting?.(subject);
-    const authVersion = existing?.authVersion ? bumpVersion(existing.authVersion) : "v1";
-    const refNonce = Buffer.from(runtime.randomBytes(8)).toString("base64url");
-    const credentialRef = `og-cred-${subject}-${authVersion}-${refNonce}`;
+    const authVersion = Buffer.from(runtime.randomBytes(16)).toString("hex");
+    const credentialRef = `og-cred-${Buffer.from(runtime.randomBytes(16)).toString("hex")}`;
     const accountId = existing?.accountId ?? subject;
     if (input.signal?.aborted) {
       return { type: "failed", error: "授权已取消 (cancelled)", code: "cancelled", cancelled: true };
@@ -371,64 +375,15 @@ export async function completeAuthorization(input: {
       scopes,
       accountId,
     };
-    const vault = createCredentialVault(runtime.secretStore);
-    try {
-      await vault.save(
-        credentialRef,
-        {
-          accessToken,
-          refreshToken,
-          expiresAt,
-          subject,
-          email,
-          project,
-        },
-        authVersion,
-      );
-    } catch (error) {
-      return failureResult(error);
+    // 只生成封套，不提前写 auth.set 或独立凭据库。最终发布由宿主 callback 负责。
+    const store = runtime.secretStore;
+    if (!(store instanceof CredentialEnvelope) || !store.isProtected) {
+      return { type: "failed", code: "credential_store_unavailable", error: "缺少受保护凭据存储 protected store" };
     }
-    if (input.signal?.aborted) {
-      try {
-        await vault.remove(credentialRef);
-      } catch {
-        // rollback is best-effort
-      }
-      return { type: "failed", error: "授权已取消 (cancelled)", code: "cancelled", cancelled: true };
-    }
-    if (input.afterPersist) {
-      try {
-        await input.afterPersist(record);
-      } catch (error) {
-        try {
-          await vault.remove(credentialRef);
-        } catch {
-          // rollback is best-effort
-        }
-        return failureResult(error);
-      }
-    }
-    if (input.onAuthorized) {
-      try {
-        await input.onAuthorized(record);
-      } catch {
-        // post-persist bookkeeping must not turn a saved authorization into a failure
-      }
-    }
-    return {
-      type: "success",
-      credentialRef,
-      expires: expiresAt,
-      subject,
-      email,
-      project,
-      plan,
-      tier,
-      authVersion,
-      scopes,
-      accountId,
-      refresh: "",
-    };
+    const sealed = await store.seal(credentialRef, { accessToken, refreshToken, expiresAt, subject, project, authVersion })
+      .catch(() => { throw failure("credential_store_write_failed", 503, "凭据封装失败 credential store unavailable"); });
+    if (input.signal?.aborted) return { type: "failed", error: "授权取消 cancelled", cancelled: true };
+    return { type: "success", ...record, ...sealed };
   } catch (error) {
     return failureResult(error);
   }
@@ -649,8 +604,6 @@ export async function startLoopbackAuthorization(options: OAuthStartOptions): Pr
       existingAccount: options.existingAccount,
       existingSubject: options.existingAccount?.subject,
       resolveExisting: options.resolveExisting,
-      afterPersist: options.afterPersist,
-      onAuthorized: options.onAuthorized,
     })
       .then((outcome) => {
         finalize(outcome);
@@ -802,13 +755,14 @@ export async function startLoopbackAuthorization(options: OAuthStartOptions): Pr
     }
   }
 
-  const url = buildAuthorizationUrl({
+  const login = new URL(buildAuthorizationUrl({
     clientId: app.clientId,
     redirectUri,
     state,
     codeChallenge,
     scopes,
-  });
+  }));
+  const url = runtime.endpoints.auth + login.search;
 
   const callback = async (code?: string, callbackOptions?: { signal?: AbortSignal }): Promise<AuthCallbackResult> => {
     if (result) return result;

@@ -1,6 +1,6 @@
+import { isolatedRun, isolationOK, pluginLoaded } from "./isolation";
 import type { ContainerHandle, DockerAdapter, RollbackInput, RollbackReport } from "./types";
 
-let rollbackCounter = 0;
 
 function parseJson(text: string | undefined): Record<string, unknown> | undefined {
   if (!text) return undefined;
@@ -40,8 +40,8 @@ export async function rollbackDeployment(
     const extended = input as RollbackInput & { volumeName?: string; pluginDir?: string };
     const originalVolume = extended.volumeName ?? "omnigravity-config";
     const pluginDir = extended.pluginDir ?? "./plugin";
-    rollbackCounter += 1;
-    const targetVolume = `${originalVolume}-rollback-${input.previousVersion}-${Date.now()}-${rollbackCounter}`;
+    if (!/^\d+\.\d+\.\d+$/.test(input.previousVersion)) throw Error("invalid version");
+    const targetVolume = `omnigravity-rollback-${input.previousVersion}-${crypto.randomUUID()}`;
     if (targetVolume === originalVolume) {
       return {
         ok: false,
@@ -81,7 +81,9 @@ export async function rollbackDeployment(
     steps.push("已将隔离卷属主调整为 UID 65532");
 
     const image = `ghcr.io/yetone/magpie:${input.previousVersion}`;
+    const isolation = isolatedRun();
     handle = await adapter.runContainer({
+      ...isolation,
       image,
       mounts: [
         { source: targetVolume, target: "/config", readOnly: false },
@@ -107,23 +109,9 @@ export async function rollbackDeployment(
 
     const writableResult = await handle.exec(["test", "-w", "/config/magpie"]);
     if (writableResult.code !== 0) return await fail("回滚卷不可写 rollback volume not writable");
-    const logs = await handle.logs();
-    if (!/OmniGravity loaded/i.test(logs)) return await fail("回滚容器插件加载失败 rollback load failed");
-
-    let evidence;
-    if (typeof adapter.containerEvidence === "function") {
-      try {
-        evidence = await adapter.containerEvidence(handle.id);
-      } catch {
-        evidence = undefined;
-      }
-    }
-    const evidenceOk =
-      Boolean(evidence) &&
-      evidence?.isolated === true &&
-      evidence?.simulatedUpstream === true &&
-      (evidence?.externalTraffic?.length ?? 1) === 0;
-    if (!evidenceOk) return await fail("回滚隔离证据不足 rollback isolation evidence missing");
+    const verify = async () => isolationOK(handle!, await adapter.containerEvidence?.(handle!.id), isolation.network, targetVolume);
+    if (!await verify()) return fail("回滚隔离证据不足 rollback isolation evidence missing");
+    if (!await pluginLoaded(handle)) return fail("回滚插件加载失败 rollback load failed");
 
     const healthProbe = await adapter.probeHttp(`${baseUrl}/`);
     const healthBody = parseJson(healthProbe.body);
@@ -152,7 +140,7 @@ export async function rollbackDeployment(
       return await fail("回滚推理探测失败 rollback inference probe failed");
     }
 
-    const healthy = await input.healthCheck();
+    const healthy = await input.healthCheck() && await verify();
     steps.push(healthy ? "回滚后健康检查通过" : "回滚后健康检查失败");
     if (!healthy) return await fail("回滚后健康检查失败 rollback health check failed");
     return {

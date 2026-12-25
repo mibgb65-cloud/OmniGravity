@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { failure } from "../errors";
 
 export interface SignatureSeed {
@@ -29,6 +30,7 @@ export interface ToolContinuationState {
 export interface RememberOptions {
   conversationKey?: string;
   expiresAt?: number;
+  now?: number;
 }
 
 interface StoredSignature {
@@ -40,15 +42,14 @@ interface StoredSignature {
   signature: string;
   expiresAt?: number;
   conversationKey?: string;
-  trustedSeed?: boolean;
-  chars: number;
+  bytes: number;
 }
 
 const MAX_SIGNATURES = 256;
-const MAX_SIGNATURE_CHARS = 32 * 1024;
-const MAX_ARGS_CHARS = 128 * 1024;
-const MAX_CACHE_CHARS = 512 * 1024;
-const WILDCARD_CONVERSATION = "*";
+const MAX_SIGNATURE_BYTES = 32 * 1024;
+const MAX_ARGS_BYTES = 128 * 1024;
+const MAX_CACHE_BYTES = 512 * 1024;
+
 
 function canonicalize(value: unknown): string {
   if (value === null || typeof value !== "object") return JSON.stringify(value);
@@ -67,7 +68,7 @@ function safeParseArgs(argumentsText: string): unknown {
 }
 
 function entryKey(accountKey: string, model: string, conversationKey: string | undefined, id: string): string {
-  return `${accountKey}\u0000${model}\u0000${conversationKey ?? WILDCARD_CONVERSATION}\u0000${id}`;
+  return JSON.stringify([accountKey, model, conversationKey, id]);
 }
 
 function messageForKey(message: unknown): unknown {
@@ -92,32 +93,18 @@ export function signatureConversationKey(
   messages: unknown[],
   beforeIndex = messages.length,
 ): string {
-  return `${sessionKey ?? ""}\u0001${conversationKeyForMessages(messages, beforeIndex)}`;
+  if (!sessionKey) return "";
+  return createHash("sha256").update(JSON.stringify([sessionKey, conversationKeyForMessages(messages, beforeIndex)])).digest("hex");
 }
 
 export class SignatureStore {
   private readonly entries = new Map<string, StoredSignature>();
   private latestNow: number | undefined;
-  private totalChars = 0;
+  private totalBytes = 0;
 
   constructor(initial?: SignatureSeed[]) {
     for (const seed of initial ?? []) {
-      const args = seed.args ?? {};
-      const chars =
-        seed.signature.length + canonicalize(args).length + seed.id.length + seed.name.length + (seed.conversationKey?.length ?? 0);
-      this.entries.set(entryKey(seed.accountKey, seed.model, seed.conversationKey, seed.id), {
-        accountKey: seed.accountKey,
-        model: seed.model,
-        id: seed.id,
-        name: seed.name,
-        args: seed.args,
-        signature: seed.signature,
-        ...(seed.expiresAt !== undefined ? { expiresAt: seed.expiresAt } : {}),
-        ...(seed.conversationKey !== undefined ? { conversationKey: seed.conversationKey } : {}),
-        ...(seed.conversationKey === undefined ? { trustedSeed: true } : {}),
-        chars,
-      });
-      this.totalChars += chars;
+      this.remember(seed.accountKey, seed.model, [{ ...seed, arguments: JSON.stringify(seed.args) }], seed);
     }
     this.evict();
   }
@@ -126,11 +113,11 @@ export class SignatureStore {
     const existing = this.entries.get(key);
     if (!existing) return;
     this.entries.delete(key);
-    this.totalChars = Math.max(0, this.totalChars - existing.chars);
+    this.totalBytes = Math.max(0, this.totalBytes - existing.bytes);
   }
 
   private evict(): void {
-    while (this.entries.size > MAX_SIGNATURES || this.totalChars > MAX_CACHE_CHARS) {
+    while (this.entries.size > MAX_SIGNATURES || this.totalBytes > MAX_CACHE_BYTES) {
       const oldest = this.entries.keys().next();
       if (oldest.done) break;
       this.deleteKey(oldest.value);
@@ -138,22 +125,22 @@ export class SignatureStore {
   }
 
   remember(accountKey: string, model: string, calls: ToolCallInput[], options: RememberOptions = {}): void {
+    if (options.now !== undefined) {
+      for (const [key, item] of this.entries) if (item.expiresAt !== undefined && item.expiresAt <= options.now) this.deleteKey(key);
+    }
+    if (!options.conversationKey || !Number.isFinite(options.expiresAt)) return;
     for (const call of calls) {
       if (!call || typeof call.signature !== "string" || call.signature.length === 0) continue;
-      if (call.signature.length > MAX_SIGNATURE_CHARS) continue;
+      if (Buffer.byteLength(call.signature) > MAX_SIGNATURE_BYTES) continue;
       if (!call.id || !call.name) continue;
       const args = call.args !== undefined ? call.args : safeParseArgs(call.arguments);
       const serializedArgs = canonicalize(args ?? {});
-      if (serializedArgs.length > MAX_ARGS_CHARS) continue;
+      if (Buffer.byteLength(serializedArgs) > MAX_ARGS_BYTES) continue;
       const key = entryKey(accountKey, model, options.conversationKey, call.id);
       this.deleteKey(key);
-      const chars =
-        call.signature.length +
-        serializedArgs.length +
-        call.id.length +
-        call.name.length +
-        (options.conversationKey?.length ?? 0);
-      if (chars > MAX_CACHE_CHARS) continue;
+      const bytes = Buffer.byteLength(key) + Buffer.byteLength(call.signature) +
+        Buffer.byteLength(serializedArgs) + Buffer.byteLength(call.name);
+      if (bytes > MAX_CACHE_BYTES) continue;
       this.entries.set(key, {
         accountKey,
         model,
@@ -163,9 +150,9 @@ export class SignatureStore {
         signature: call.signature,
         ...(options.expiresAt !== undefined ? { expiresAt: options.expiresAt } : {}),
         ...(options.conversationKey !== undefined ? { conversationKey: options.conversationKey } : {}),
-        chars,
+        bytes,
       });
-      this.totalChars += chars;
+      this.totalBytes += bytes;
       this.evict();
     }
   }
@@ -183,16 +170,8 @@ export class SignatureStore {
     conversationKey?: string,
   ): string | undefined {
     this.noteNow(now);
-    let entry: StoredSignature | undefined;
-    if (conversationKey !== undefined) {
-      entry = this.entries.get(entryKey(accountKey, model, conversationKey, call.id));
-      if (!entry) {
-        const wildcard = this.entries.get(entryKey(accountKey, model, undefined, call.id));
-        if (wildcard?.trustedSeed) entry = wildcard;
-      }
-    } else {
-      entry = this.entries.get(entryKey(accountKey, model, undefined, call.id));
-    }
+    if (!conversationKey) return undefined;
+    const entry = this.entries.get(entryKey(accountKey, model, conversationKey, call.id));
     if (!entry) return undefined;
     if (entry.name !== call.name) return undefined;
     if (entry.expiresAt !== undefined) {
@@ -220,7 +199,7 @@ export class SignatureStore {
 
   invalidateAll(): void {
     this.entries.clear();
-    this.totalChars = 0;
+    this.totalBytes = 0;
   }
 
   snapshot(): unknown {

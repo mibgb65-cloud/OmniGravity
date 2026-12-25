@@ -5,7 +5,7 @@ export interface CredentialVault {
   save(ref: string, secret: SecretRecord, expectedAuthVersion?: string): Promise<void>;
   load(ref: string): Promise<SecretRecord | null>;
   remove(ref: string): Promise<void>;
-  updateIfVersion(ref: string, expectedAuthVersion: string, secret: SecretRecord): Promise<boolean>;
+  updateIfVersion(ref: string, expectedAuthVersion: string, secret: SecretRecord, original?: SecretRecord): Promise<boolean>;
   exists(ref: string): Promise<boolean>;
 }
 
@@ -26,15 +26,9 @@ function requireProtected(store: SecretStore): void {
   }
 }
 
-const updatesInFlight = new WeakMap<SecretStore, Set<string>>();
-
-function inFlightFor(store: SecretStore): Set<string> {
-  let set = updatesInFlight.get(store);
-  if (!set) {
-    set = new Set<string>();
-    updatesInFlight.set(store, set);
-  }
-  return set;
+function bound(value: SecretRecord): boolean {
+  return [value.authVersion, value.subject, value.project, value.accessToken, value.refreshToken]
+    .every(v => typeof v === "string" && v.trim().length > 0) && Number.isFinite(value.expiresAt) && value.expiresAt > 0;
 }
 
 export function createCredentialVault(store: SecretStore | undefined): CredentialVault {
@@ -48,7 +42,7 @@ export function createCredentialVault(store: SecretStore | undefined): Credentia
         ...(expectedAuthVersion ? { authVersion: expectedAuthVersion } : {}),
       };
       try {
-        await target.put(ref, value);
+        if (!bound(value) || !await target.compareExchange(ref, null, value)) throw new Error("invalid or occupied");
       } catch (error) {
         if (error instanceof Error && /read-only|readonly|refus/i.test(error.message)) {
           throw failure(
@@ -84,56 +78,25 @@ export function createCredentialVault(store: SecretStore | undefined): Credentia
       const target = requireStore(store);
       requireProtected(target);
       try {
-        await target.delete(ref);
+        const current = await target.get(ref);
+        if (current && !await target.compareExchange(ref, current, null)) throw new Error("changed");
       } catch {
         throw failure("credential_store_unavailable", 503, "凭据存储不可用 (secret store delete failed)");
       }
     },
 
-    async updateIfVersion(ref: string, expectedAuthVersion: string, secret: SecretRecord): Promise<boolean> {
+    async updateIfVersion(ref: string, expectedAuthVersion: string, secret: SecretRecord, original?: SecretRecord): Promise<boolean> {
       const target = requireStore(store);
       requireProtected(target);
-      const inFlight = inFlightFor(target);
-      if (inFlight.has(ref)) return false;
-      inFlight.add(ref);
       try {
-        let current: SecretRecord | null;
-        try {
-          current = await target.get(ref);
-        } catch {
-          throw failure("credential_store_unavailable", 503, "凭据存储不可用 (secret store unavailable)");
-        }
-        if (!current) return false;
-        if (typeof current.authVersion === "string" && current.authVersion !== expectedAuthVersion) {
-          return false;
-        }
-        // Re-read immediately before writing so a concurrent replacement with a
-        // different auth version or token is detected instead of overwritten.
-        let confirm: SecretRecord | null;
-        try {
-          confirm = await target.get(ref);
-        } catch {
-          throw failure("credential_store_unavailable", 503, "凭据存储不可用 (secret store unavailable)");
-        }
-        if (!confirm) return false;
-        if (typeof confirm.authVersion === "string" && confirm.authVersion !== expectedAuthVersion) {
-          return false;
-        }
-        if (confirm.accessToken !== current.accessToken || confirm.refreshToken !== current.refreshToken) {
-          return false;
-        }
-        const value: SecretRecord = { ...secret, authVersion: expectedAuthVersion };
-        try {
-          await target.put(ref, value);
-        } catch (error) {
-          if (error instanceof Error && /read-only|readonly|refus/i.test(error.message)) {
-            throw failure("credential_store_readonly", 503, "凭据存储只读或被拒绝写入 (secret store readonly)");
-          }
-          throw failure("credential_store_write_failed", 503, "凭据存储写入失败 (secret store write failed)");
-        }
-        return true;
-      } finally {
-        inFlight.delete(ref);
+        const current = original ?? await target.get(ref);
+        if (!current || !bound(current) || current.authVersion !== expectedAuthVersion) return false;
+        const next = { ...current, ...secret };
+        if (!bound(next) || next.subject !== current.subject || next.project !== current.project ||
+            next.authVersion !== current.authVersion) return false;
+        return await target.compareExchange(ref, current, next);
+      } catch {
+        throw failure("credential_store_write_failed", 503, "凭据条件更新失败");
       }
     },
 

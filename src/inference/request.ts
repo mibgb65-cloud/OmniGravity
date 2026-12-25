@@ -31,6 +31,7 @@ const ALLOWED_REQUEST_KEYS = new Set([
   "tools",
   "tool_choice",
   "stream",
+  "stream_options",
   "temperature",
   "top_p",
   "max_tokens",
@@ -230,6 +231,13 @@ export function validateChatRequest(request: ChatCompletionRequest): void {
   if (record.n !== undefined && record.n !== 1) {
     badRequest("不支持的参数 unsupported parameter: n", "unsupported_parameter");
   }
+  // Magpie 的 Chat 转换器会要求流式用量；不把控制字段透传给 Google。
+  if (record.stream_options !== undefined) {
+    const options = record.stream_options;
+    if (record.stream !== true || !isPlainObject(options) || options.include_usage !== true || Object.keys(options).length !== 1) {
+      badRequest("stream_options 参数无效 invalid stream_options");
+    }
+  }
   if (record.temperature !== undefined) {
     const value = record.temperature;
     if (typeof value !== "number" || !Number.isFinite(value) || value < 0 || value > 2) {
@@ -359,6 +367,7 @@ export function buildGenerateRequest(input: BuildRequestInput): UpstreamGenerate
         const inline = inlineSignature(rawCall);
         let signature: string | undefined;
         if (input.signatures) {
+          if (!input.sessionKey) badRequest("缺少可信会话 invalid tool signature session");
           signature = input.signatures.resolve(
             input.accountKey ?? "",
             input.upstreamModel,
