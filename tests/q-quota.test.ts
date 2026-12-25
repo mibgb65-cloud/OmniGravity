@@ -22,6 +22,7 @@ import {
   quotaSummaryRaw,
 } from "./helpers/fixtures";
 import { T } from "./helpers/clock";
+import { withTimeout } from "./helpers/async";
 
 const MINUTE = 60_000;
 const HOUR = 60 * MINUTE;
@@ -158,6 +159,11 @@ test("Q02 maps Argon to its independent group before Gemini and keeps Helium una
   const reverse = quotaSnapshot("A", "v1", reverseGroups);
   expect(exhaustedUntil(reverse, "gemini-helium-high", T)).toEqual({ blocked: false, until: null });
   expect(exhaustedUntil(reverse, "gemini-4-argon-high", T)).toEqual({ blocked: true, until: T + 2 * HOUR });
+
+  const onlyGemini = [group("Gemini Models", [bucket("main", 0, T + HOUR)])];
+  expect(groupForModel("gemini-4-argon-high", onlyGemini)).toBe("");
+  const argonMissing = quotaSnapshot("A", "v1", onlyGemini);
+  expect(exhaustedUntil(argonMissing, "gemini-4-argon-high", T)).toEqual({ blocked: false, until: null });
 });
 
 test("Q03 shares Claude and GPT-OSS in one group, leaves Gemini unaffected and does not spread across accounts", () => {
@@ -200,6 +206,16 @@ test("Q04 treats unknown groups, description-only, empty groups and missing frac
   const geminiWindow = (usage.windows ?? []).find((window) => window.name.includes("Gemini Models") || window.name.includes("missing"));
   if (geminiWindow) {
     expect(geminiWindow.used == null).toBe(true);
+  }
+
+  const zeroSnapshot = quotaSnapshot("A", "v1", [group("Gemini Models", [bucket("zero", 0, T + 20 * MINUTE)])]);
+  for (const modelsByGroup of [undefined, { "Gemini Models": [] as string[] }]) {
+    const noCatalogUsage = toUsageResult(zeroSnapshot, { plan: "Ultra 20x", now: T, modelsByGroup });
+    for (const window of noCatalogUsage.windows ?? []) {
+      if (window.used === 100) {
+        expect(Boolean(window.aside === true || (Array.isArray(window.models) && window.models.length > 0))).toBe(true);
+      }
+    }
   }
 });
 
@@ -275,6 +291,8 @@ test("Q07 does not prescreen or emit an all-account block when 0% windows lack a
       expect(window.used === 100 && !window.aside).toBe(false);
     }
   }
+  const boundary = quotaSnapshot("A", "v1", [group("Gemini Models", [bucket("zero", 0, T + 8 * DAY)])]);
+  expect(exhaustedUntil(boundary, "gemini-helium-high", T)).toEqual({ blocked: true, until: T + 8 * DAY });
 });
 
 test("Q08 blocks until the latest exhausted window reset and ignores a later positive-balance reset", () => {
@@ -306,6 +324,10 @@ test("Q09 rejects out-of-range fractions, bad times, control characters, duplica
     ["fraction-low", { groups: [{ displayName: "G", buckets: [{ bucketId: "b", displayName: "B", window: "5h", remainingFraction: -0.1, resetTime: new Date(T + HOUR).toISOString() }] }] }],
     ["fraction-high", { groups: [{ displayName: "G", buckets: [{ bucketId: "b", displayName: "B", window: "5h", remainingFraction: 1.1, resetTime: new Date(T + HOUR).toISOString() }] }] }],
     ["bad-time", { groups: [{ displayName: "G", buckets: [{ bucketId: "b", displayName: "B", window: "5h", remainingFraction: 0.5, resetTime: "not-a-time" }] }] }],
+    ["date-only-time", { groups: [{ displayName: "G", buckets: [{ bucketId: "b", displayName: "B", window: "5h", remainingFraction: 0.5, resetTime: "2026-12-25" }] }] }],
+    ["space-time", { groups: [{ displayName: "G", buckets: [{ bucketId: "b", displayName: "B", window: "5h", remainingFraction: 0.5, resetTime: "2026-12-25 00:00:00" }] }] }],
+    ["no-zone-time", { groups: [{ displayName: "G", buckets: [{ bucketId: "b", displayName: "B", window: "5h", remainingFraction: 0.5, resetTime: "2026-12-25T00:00:00" }] }] }],
+    ["bad-offset-time", { groups: [{ displayName: "G", buckets: [{ bucketId: "b", displayName: "B", window: "5h", remainingFraction: 0.5, resetTime: "2026-12-25T00:00:00+99:00" }] }] }],
     ["control-group-name", { groups: [{ displayName: "Bad\u0000Group", buckets: [] }] }],
     ["control-description", { groups: [{ displayName: "G", description: "Bad\u0007Desc", buckets: [] }] }],
     ["control-bucket-id", { groups: [{ displayName: "G", buckets: [{ bucketId: "bad\u0001id", displayName: "B", window: "5h", remainingFraction: 0.5 }] }] }],
@@ -352,6 +374,20 @@ test("Q09 rejects out-of-range fractions, bad times, control characters, duplica
     { accountId: "A", authVersion: "v1", now: T },
   );
   expect(thirtyTwo.groups[0].buckets.length).toBe(32);
+  for (const badNow of [Number.NaN, Number.POSITIVE_INFINITY]) {
+    try {
+      parseQuotaSummary({ groups: [] }, { accountId: "A", authVersion: "v1", now: badNow });
+      throw new Error("invalid now accepted");
+    } catch (error) {
+      if (!isPluginError(error)) throw error;
+      expect(error.code).toBe("invalid_response");
+    }
+  }
+  const offset = parseQuotaSummary(
+    { groups: [{ displayName: "G", buckets: [{ bucketId: "b", displayName: "B", window: "5h", remainingFraction: 0.5, resetTime: "2026-12-25T08:00:00+08:00" }] }] },
+    { accountId: "A", authVersion: "v1", now: T },
+  );
+  expect(offset.groups[0].buckets[0].resetsAt).toBe("2026-12-25T00:00:00.000Z");
 });
 
 test("Q10 keeps stale snapshots with timestamp and only unexpired exhaustion evidence, isolates reauthorization and keeps catalogs", async () => {
@@ -380,6 +416,73 @@ test("Q10 keeps stale snapshots with timestamp and only unexpired exhaustion evi
   expect(store.blockedUntil("A", "v2", "gemini-helium-high", T + MINUTE).blocked).toBe(false);
   expect(catalogs.get("A", "v1")?.routable["gemini-helium-high"]).toBeDefined();
   expect(Object.keys(catalogs.publishForAccount("A", "v1"))).toContain("gemini-helium-high");
+
+  const invalidStore = new QuotaStore([{ ...snapshot, fetchedAt: Number.NaN }]);
+  expect(invalidStore.get("A", "v1")).toBeUndefined();
+  expect(invalidStore.blockedUntil("A", "v1", "gemini-helium-high", T).blocked).toBe(false);
+
+  const host = await createFakeHost();
+  host.upstream.setModelsResponse("A", availableModelsRaw(["gemini-helium-high"]));
+  host.upstream.setQuotaResponse("A", quotaSummaryRaw([rawGroup("Gemini Models", [rawBucket("zero", 0, T + 20 * MINUTE)])]));
+  const freshUsage = await host.usage("A", { asked: true });
+  expect(freshUsage.windows?.length ?? 0).toBeGreaterThan(0);
+  expect(host.upstream.quotaCalls.length).toBe(1);
+  expect((host.upstream.quotaCalls[0].redirect) === "manual" || (host.upstream.quotaCalls[0].redirect) === "error").toBe(true);
+  host.upstream.setQuotaError("A", { status: 503, body: { error: { message: "quota down" } } });
+  let staleUsage: Awaited<ReturnType<typeof host.usage>> | undefined;
+  let staleFailed = false;
+  try {
+    staleUsage = await host.usage("A", { asked: true });
+  } catch {
+    staleFailed = true;
+  }
+  expect(staleFailed).toBe(false);
+  expect(host.upstream.quotaCalls.length).toBe(2);
+  expect(staleUsage?.windows?.length ?? 0).toBeGreaterThan(0);
+  expect((staleUsage as { stale?: boolean } | undefined)?.stale).toBe(true);
+  expect((staleUsage as { fetchedAt?: unknown } | undefined)?.fetchedAt).toBeDefined();
+  host.upstream.setQuotaError("A", null);
+  host.upstream.setQuotaResponse("A", quotaSummaryRaw());
+  const refreshedUsage = await host.usage("A", { asked: false });
+  expect(host.upstream.quotaCalls.length).toBe(3);
+  expect((refreshedUsage as { stale?: boolean }).stale).not.toBe(true);
+
+  const redirectHost = await createFakeHost();
+  redirectHost.upstream.setModelsResponse("A", availableModelsRaw(["gemini-helium-high"]));
+  redirectHost.upstream.setQuotaError("A", { status: 307, headers: { location: "https://evil.example/quota" } });
+  let redirectFailed = false;
+  try {
+    const result = await redirectHost.usage("A", { asked: true });
+    if ((result.windows?.length ?? 0) === 0) redirectFailed = true;
+  } catch {
+    redirectFailed = true;
+  }
+  expect(redirectFailed).toBe(true);
+  expect(redirectHost.upstream.externalCalls).toEqual([]);
+  expect(redirectHost.upstream.quotaCalls.length).toBe(1);
+  expect((redirectHost.upstream.quotaCalls[0].redirect) === "manual" || (redirectHost.upstream.quotaCalls[0].redirect) === "error").toBe(true);
+
+  const timeoutHost = await createFakeHost({ settings: { quotaTimeoutMs: 40 } });
+  timeoutHost.upstream.setModelsResponse("A", availableModelsRaw(["gemini-helium-high"]));
+  timeoutHost.upstream.setQuotaHandler("A", () => {
+    const stream = new ReadableStream<Uint8Array>({
+      start() {
+        // headers arrive, body never completes
+      },
+    });
+    return new Response(stream, { status: 200, headers: { "content-type": "application/json" } });
+  });
+  let timedOut = false;
+  const quotaTimeoutStarted = Date.now();
+  try {
+    await withTimeout(timeoutHost.usage("A", { asked: true }), 800, "quota body timeout");
+  } catch {
+    timedOut = true;
+  }
+  expect(timedOut).toBe(true);
+  expect(Date.now() - quotaTimeoutStarted).toBeLessThan(500);
+  expect(timeoutHost.upstream.quotaCalls.length).toBe(1);
+  expect(timeoutHost.upstream.quotaCalls[0].signal?.aborted).toBe(true);
 });
 
 test("Q11 does not perform background quota reads without permission and queries only the current account once when the user asks", async () => {
@@ -443,4 +546,11 @@ test("Q11 does not perform background quota reads without permission and queries
   expect(host.upstream.quotaCalls.length).toBe(1);
   expect(host.upstream.quotaCalls[0].accountId).toBe("A");
   expect(asked.windows?.length ?? 0).toBeGreaterThan(0);
+
+  const forbiddenHost = await createFakeHost({
+    hostCapabilities: baseHostCapabilities({ quotaQuery: "forbidden" }),
+  });
+  const forbidden = await forbiddenHost.usage("A", { asked: true });
+  expect(forbiddenHost.upstream.quotaCalls.length).toBe(0);
+  expect(forbidden.error !== undefined || forbidden.notRead === true || (forbidden.windows?.length ?? 0) === 0).toBe(true);
 });

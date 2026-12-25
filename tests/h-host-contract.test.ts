@@ -1,11 +1,25 @@
 import { test, expect } from "bun:test";
 import { createFakeHost } from "./helpers/fake_host";
-import { accountSeed, baseHostCapabilities, generateResponseJson, jsonResponse } from "./helpers/fixtures";
+import { accountSeed, availableModelsRaw, baseHostCapabilities, errorJson, generateResponseJson, jsonResponse } from "./helpers/fixtures";
 import { waitUntil } from "./helpers/async";
 import { installConsoleCapture } from "./helpers/env";
 import { PROVIDER_ID, PROVIDER_NPM } from "../src/config";
 import { inspectHostCompatibility } from "../src/host/contract";
+import { isPluginError } from "../src/errors";
 import { redactText, redactValue } from "../src/redact";
+
+async function failedText(fn: () => Promise<unknown>): Promise<{ failed: boolean; text: string }> {
+  try {
+    const value = await fn();
+    if (value instanceof Response) {
+      return { failed: value.status >= 400, text: await value.clone().text().catch(() => "") };
+    }
+    return { failed: false, text: JSON.stringify(value) };
+  } catch (error) {
+    const code = (error as { code?: string } | null)?.code;
+    return { failed: true, text: error instanceof Error ? `${error.message} ${code ?? ""}` : String(error) };
+  }
+}
 
 test("H01 loads twice into one independent omnigravity provider using openai-compatible chat", async () => {
   const host = await createFakeHost();
@@ -97,9 +111,28 @@ test("H03 uses only the account selected by the host and never rotates inside on
   expect(host.upstream.generateCalls[0].accessToken).toBe(accountSeed("B").accessToken);
   expect(host.upstream.generateCalls[0].project).toBe("project-B");
   expect(host.upstream.generateCalls.some((call) => call.accountId === "A")).toBe(false);
+
+  const second = await createFakeHost();
+  second.upstream.setModelsResponse("A", availableModelsRaw(["gemini-helium-high"]));
+  second.upstream.setModelsResponse("B", availableModelsRaw(["gemini-helium-high"]));
+  second.upstream.setGenerateHandler("A", () =>
+    errorJson(
+      429,
+      { error: { message: "You have exhausted your capacity on this model. Your quota will reset after 2m." } },
+      { "retry-after": "120" },
+    ),
+  );
+  second.upstream.setGenerateHandler("B", () =>
+    jsonResponse({ response: { candidates: [{ content: { parts: [{ text: "from B" }] }, finishReason: "STOP" }] } }),
+  );
+  const limited = await second.chat("A", { model: "gemini-helium-high", messages: [{ role: "user", content: "hello" }] });
+  expect(limited.status).toBe(429);
+  expect(second.upstream.generateCalls.length).toBe(1);
+  expect(second.upstream.generateCalls[0].accountId).toBe("A");
+  expect(second.upstream.generateCalls.some((call) => call.accountId === "B")).toBe(false);
 });
 
-test("H04 reports concrete host incompatibilities and blocks affected capabilities without degrading", () => {
+test("H04 reports concrete host incompatibilities and blocks affected capabilities without degrading", async () => {
   const missingHooks = inspectHostCompatibility(
     baseHostCapabilities({ hooks: { authRefresh: false, authUsage: false, providerModels: false, loopbackPaste: false } }),
   );
@@ -135,6 +168,41 @@ test("H04 reports concrete host incompatibilities and blocks affected capabiliti
   const routingText = noRouting.blockers.map((blocker) => `${blocker.code}:${blocker.capability}`).join(" ");
   expect(routingText).toMatch(/routing|queue|balanced|preferred|fixed|retry/i);
   expect(noRouting.blockers.some((blocker) => blocker.code === "routing_unsupported")).toBe(true);
+
+  const incompatibilities: Array<[string, ReturnType<typeof baseHostCapabilities>, string]> = [
+    ["missing-refresh", baseHostCapabilities({ hooks: { authRefresh: false } }), "auth_refresh_missing"],
+    ["disabled", baseHostCapabilities({ providerEnabled: false }), "provider_disabled"],
+    ["quota-forbidden", baseHostCapabilities({ quotaQuery: "forbidden" }), "quota_query_forbidden"],
+    [
+      "routing-unsupported",
+      baseHostCapabilities({
+        routing: {
+          queue: false,
+          balanced: false,
+          preferredTier: false,
+          fixedAccount: false,
+          maxAttempts: 1,
+          retryClassification: false,
+        },
+      }),
+      "routing_unsupported",
+    ],
+  ];
+  for (const [name, capabilities, expectedBlocker] of incompatibilities) {
+    const host = await createFakeHost({ hostCapabilities: capabilities });
+    expect(isPluginError(host.configError)).toBe(true);
+    if (isPluginError(host.configError)) {
+      expect(host.configError.code).toBe("host_incompatible");
+      expect(host.configError.blockers?.join(" ")).toContain(expectedBlocker);
+    }
+    expect(host.config.provider[PROVIDER_ID]).toBeUndefined();
+    expect(host.upstream.calls.length).toBe(0);
+    const usage = await failedText(() => host.usage("A"));
+    expect(usage.failed).toBe(true);
+    expect(usage.text).toMatch(/host_incompatible|宿主不兼容|incompatible|blocked|blockers/i);
+    expect(host.upstream.quotaCalls.length).toBe(0);
+    expect(name.length).toBeGreaterThan(0);
+  }
 });
 
 test("H05 ignores attacker URLs, project/auth overrides and never follows generation redirects", async () => {
@@ -165,13 +233,18 @@ test("H05 ignores attacker URLs, project/auth overrides and never follows genera
   expect(call.headers.get("authorization")).not.toContain("host-key-sentinel");
   expect(JSON.stringify(Array.from(call.headers.entries()))).not.toContain("host-key");
 
-  host.upstream.setGenerateHandler("A", () =>
-    new Response(null, { status: 302, headers: { location: "https://evil.example/redirect" } }),
-  );
-  const redirected = await host.chat("A", { model: "gemini-helium-high", messages: [{ role: "user", content: "redirect" }] });
-  expect(redirected.status).not.toBe(200);
-  expect(host.upstream.externalCalls).toEqual([]);
-  expect(host.upstream.generateCalls.length).toBe(2);
+  for (const status of [302, 307, 308]) {
+    host.upstream.setGenerateHandler("A", () =>
+      new Response(null, { status, headers: { location: "https://evil.example/redirect" } }),
+    );
+    const redirected = await host.chat("A", { model: "gemini-helium-high", messages: [{ role: "user", content: "redirect" }] });
+    expect(redirected.status).not.toBe(200);
+    expect(host.upstream.externalCalls).toEqual([]);
+  }
+  expect(host.upstream.generateCalls.length).toBe(4);
+  for (const call of host.upstream.generateCalls) {
+    expect((call.redirect) === "manual" || (call.redirect) === "error").toBe(true);
+  }
 });
 
 test("H06 redacts secret sentinels from logs, errors, config, snapshots and diagnostics", async () => {
@@ -233,6 +306,62 @@ test("H06 redacts secret sentinels from logs, errors, config, snapshots and diag
       expect(all).not.toContain(sentinel);
     }
     expect(host.secretInAuthFile).toBe(false);
+
+    const callbackHost = await createFakeHost();
+    const started = await callbackHost.signIn();
+    expect(started.ok).toBe(true);
+    const session = started.session!;
+    const callback = new URL(session.redirectUri);
+    callback.searchParams.set("error", sentinels[5]);
+    callback.searchParams.set("state", session.state);
+    await callbackHost.rawCallbackGet(session, callback.toString());
+    const finished = await callbackHost.finishSession(session);
+    expect(`${finished.error ?? ""} ${finished.code ?? ""}`).not.toContain(sentinels[5]);
+    expect([...callbackHost.logs, ...consoleCapture.logs].join("\n")).not.toContain(sentinels[5]);
+
+    const faultHost = await createFakeHost({
+      accounts: [accountSeed("A", { accessToken: sentinels[0], refreshToken: sentinels[1] })],
+    });
+    faultHost.upstream.issueCode("A", "code-A-fault");
+    faultHost.upstream.addTransportFault((url) => url.includes("/token"), new Error(`transport token ${sentinels[2]}`));
+    faultHost.upstream.addTransportFault(
+      (url) => url.includes("fetchAvailableModels"),
+      new Error(`transport models ${sentinels[3]}`),
+    );
+    faultHost.upstream.addTransportFault(
+      (url) => url.includes("retrieveUserQuotaSummary"),
+      new Error(`transport quota ${sentinels[3]}`),
+    );
+    faultHost.upstream.addTransportFault(
+      (url) => url.includes("generateContent"),
+      new Error(`transport generate ${sentinels[4]}`),
+    );
+    const faultErrors: string[] = [];
+    const faultStart = await faultHost.signIn();
+    if (faultStart.ok) {
+      const faultFinish = await faultHost.completeCallback(faultStart.session!, { code: "code-A-fault" });
+      faultErrors.push(`${faultFinish.error ?? ""} ${faultFinish.code ?? ""}`);
+    } else {
+      faultErrors.push(`${faultStart.error ?? ""} ${faultStart.code ?? ""}`);
+    }
+    for (const action of [
+      () => faultHost.models("A"),
+      () => faultHost.usage("A", { asked: true }),
+      () => faultHost.chat("A", { model: "gemini-helium-high", messages: [{ role: "user", content: "fault" }] }),
+    ]) {
+      const outcome = await failedText(action);
+      faultErrors.push(outcome.text);
+    }
+    const faultAll = [
+      ...faultHost.logs,
+      ...consoleCapture.logs,
+      ...faultErrors,
+      JSON.stringify(faultHost.authJson()),
+      JSON.stringify(faultHost.config),
+    ].join("\n");
+    for (const sentinel of sentinels) {
+      expect(faultAll).not.toContain(sentinel);
+    }
   } finally {
     consoleCapture.restore();
   }

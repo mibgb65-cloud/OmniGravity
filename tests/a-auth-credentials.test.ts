@@ -8,7 +8,7 @@ import type { SignInSession } from "./helpers/fake_host";
 import { FakeUpstream } from "./helpers/fake_upstream";
 import { accountSeed, generateResponseJson, quotaSummaryRaw } from "./helpers/fixtures";
 import { T } from "./helpers/clock";
-import { waitUntil } from "./helpers/async";
+import { waitUntil, withTimeout } from "./helpers/async";
 import { httpGet } from "./helpers/http";
 import {
   describeCloudMigrationReadiness,
@@ -18,6 +18,23 @@ import {
 
 function authSnapshot(host: FakeMagpieHost): string {
   return JSON.stringify(host.authJson());
+}
+
+async function failedText(fn: () => Promise<unknown>): Promise<{ failed: boolean; text: string }> {
+  try {
+    const value = await fn();
+    if (value instanceof Response) {
+      const text = await value.clone().text().catch(() => "");
+      return { failed: value.status >= 400, text };
+    }
+    return { failed: false, text: JSON.stringify(value) };
+  } catch (error) {
+    const code = (error as { code?: string } | null)?.code;
+    return {
+      failed: true,
+      text: error instanceof Error ? `${error.message} ${code ?? ""}` : String(error),
+    };
+  }
 }
 
 function callbackUrl(redirectUri: string, params: Record<string, string>): string {
@@ -87,6 +104,62 @@ test("A01 blocks missing app approval, authorization, scopes or ordinary-oauth-o
   expect(text).toMatch(/许可|授权|approval|permission|internal/i);
   expect(host.upstream.calls.length).toBe(0);
   expect(host.upstream.externalCalls).toEqual([]);
+
+  const existingHost = await createFakeHost({ oauthApp: null });
+  for (const action of [
+    () => existingHost.models("A"),
+    () => existingHost.usage("A"),
+    () => existingHost.chat("A", { model: "gemini-helium-high", messages: [{ role: "user", content: "blocked" }] }),
+  ]) {
+    const outcome = await failedText(action);
+    expect(outcome.failed).toBe(true);
+    expect(outcome.text).toMatch(/许可|授权|approval|permission|blocked|cloud/i);
+  }
+  expect(existingHost.upstream.modelsCalls.length).toBe(0);
+  expect(existingHost.upstream.quotaCalls.length).toBe(0);
+  expect(existingHost.upstream.generateCalls.length).toBe(0);
+  expect(existingHost.upstream.externalCalls).toEqual([]);
+
+  const scopeHost = await createFakeHost({
+    oauthApp: { ...TEST_OAUTH_APP, scopes: ["https://www.googleapis.com/auth/userinfo.email"] },
+  });
+  const scopeOutcome = await scopeHost.signIn();
+  expect(scopeOutcome.ok).toBe(false);
+  expect(`${scopeOutcome.error ?? ""} ${(scopeOutcome.blockers ?? []).join(" ")} ${scopeOutcome.code ?? ""}`).toMatch(
+    /scope|cloud-platform|权限|permission/i,
+  );
+  expect(scopeHost.upstream.calls.length).toBe(0);
+
+  const strictHost = await createFakeHost();
+  const baseAuth = strictHost.authRecord("A");
+  const malformedAuths: Array<[string, Record<string, unknown>]> = [
+    ["missing-scope", { ...baseAuth, scopes: ["https://www.googleapis.com/auth/userinfo.email"] }],
+    ["missing-project", { ...baseAuth, project: "" }],
+    ["missing-subject", { ...baseAuth, subject: "" }],
+  ];
+  for (const [name, badAuth] of malformedAuths) {
+    const modelsResult = await failedText(() =>
+      strictHost.plugin.provider!.models!(strictHost.providerEntry(), { auth: badAuth as never }),
+    );
+    expect(modelsResult.failed).toBe(true);
+    const usageResult = await failedText(() =>
+      strictHost.plugin.auth!.usage!(async () => badAuth as never, {}, { asked: true }),
+    );
+    expect(usageResult.failed).toBe(true);
+    const loader = await strictHost.plugin.auth!.loader!(async () => badAuth as never, strictHost.providerEntry());
+    const loaderResult = await failedText(() =>
+      loader.fetch("https://omnigravity.invalid/v1/chat/completions", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ model: "gemini-helium-high", messages: [{ role: "user", content: "bad auth" }] }),
+      }),
+    );
+    expect(loaderResult.failed).toBe(true);
+    expect(name.length).toBeGreaterThan(0);
+  }
+  expect(strictHost.upstream.modelsCalls.length).toBe(0);
+  expect(strictHost.upstream.quotaCalls.length).toBe(0);
+  expect(strictHost.upstream.generateCalls.length).toBe(0);
 });
 
 test("A02 starts loopback-only auto sign-in with random state, PKCE S256 and minimal scopes", async () => {
@@ -146,8 +219,24 @@ test("A03 pasted loopback address is forwarded only to the loopback port and exc
     expect(session.codeChallenge).toBeDefined();
     expect(computed).toBe(session.codeChallenge!);
     expect(host.upstream.externalCalls).toEqual([]);
+    expect((tokenCall.redirect) === "manual" || (tokenCall.redirect) === "error").toBe(true);
   } finally {
     await host.cancelSignIn(session);
+  }
+
+  for (const status of [307, 308]) {
+    const redirectHost = await createFakeHost();
+    const before = authSnapshot(redirectHost);
+    redirectHost.upstream.issueCode("A", "code-redirect");
+    redirectHost.upstream.setTokenError("A", { status, headers: { location: "https://evil.example/token" } });
+    const started = await redirectHost.signIn();
+    expect(started.ok).toBe(true);
+    const finished = await redirectHost.completeCallback(started.session!, { code: "code-redirect" });
+    expect(finished.ok).toBe(false);
+    expect(redirectHost.upstream.externalCalls).toEqual([]);
+    expect(redirectHost.upstream.tokenCalls.length).toBe(1);
+    expect((redirectHost.upstream.tokenCalls[0].redirect) === "manual" || (redirectHost.upstream.tokenCalls[0].redirect) === "error").toBe(true);
+    expect(authSnapshot(redirectHost)).toBe(before);
   }
 });
 
@@ -242,6 +331,25 @@ test("A04 rejects non-loopback, wrong-port, wrong-path, missing/duplicate params
       await host.cancelSignIn(session);
     }
   }
+
+  {
+    const host = await createFakeHost({ settings: { oauthTimeoutMs: 50 } });
+    const code = host.upstream.issueCode("A", "code-bare");
+    const started = await host.signIn();
+    expect(started.ok).toBe(true);
+    const session = started.session!;
+    const before = authSnapshot(host);
+    let result: { type?: string; error?: string };
+    try {
+      result = (await withTimeout(session.callback(code), 800, "bare auto callback")) as { type?: string; error?: string };
+    } catch (error) {
+      result = { type: "failed", error: error instanceof Error ? error.message : String(error) };
+    }
+    expect(result.type).toBe("failed");
+    expect(host.upstream.tokenCalls.length).toBe(0);
+    expect(authSnapshot(host)).toBe(before);
+    await host.cancelSignIn(session);
+  }
 });
 
 test("A05 concurrent duplicate callback and completed replay exchange the code once and create no duplicate account", async () => {
@@ -290,19 +398,28 @@ test("A06 distinguishes deny, cancel, timeout, replacement and bind failure, cle
     expect(started.ok).toBe(true);
     const session = started.session!;
     await host.cancelSignIn(session);
+    const cancelled = await withTimeout(session.callback(undefined), 500, "cancelled callback").catch((error) => ({
+      type: "failed",
+      error: error instanceof Error ? error.message : String(error),
+    }));
+    expect(cancelled.type).toBe("failed");
     const late = await host.rawCallbackGet(session, callbackUrl(session.redirectUri, { code: "late", state: session.state }));
     expect(late.status === 0 || late.status >= 400).toBe(true);
     expect(host.upstream.tokenCalls.length).toBe(0);
     expect(authSnapshot(host)).toBe(before);
   }
   {
-    const host = await createFakeHost({ runtime: { oauthTimeoutMs: 30 } });
+    const host = await createFakeHost({ settings: { oauthTimeoutMs: 30 } });
     const before = authSnapshot(host);
     const started = await host.signIn();
     expect(started.ok).toBe(true);
     const session = started.session!;
-    const finished = await host.finishSession(session);
+    const timeoutStarted = Date.now();
+    const finished = await withTimeout(host.finishSession(session), 800, "oauth timeout completion");
+    const timeoutElapsed = Date.now() - timeoutStarted;
+    expect(timeoutElapsed).toBeLessThan(600);
     expect(finished.ok).toBe(false);
+    expect(finished.code).toBe("oauth_timeout");
     expect(`${finished.error ?? ""} ${finished.code ?? ""}`).toMatch(/timeout|timed out|expired|超时/i);
     expect(host.upstream.tokenCalls.length).toBe(0);
     expect(authSnapshot(host)).toBe(before);
@@ -381,7 +498,10 @@ test("A07 stores only protected OAuth secrets, uses absolute ms expiry and keeps
   const authText = JSON.stringify(host.authJson());
   expect(authText).not.toContain(stored?.accessToken ?? "__never__");
   expect(authText).not.toContain(stored?.refreshToken ?? "__never__");
+  expect((host.upstream.tokenCalls[0].redirect) === "manual" || (host.upstream.tokenCalls[0].redirect) === "error").toBe(true);
 
+  const oldLoader = await host.loader("A", { skipFresh: true });
+  const firstAuth = host.authRecord("A");
   const secondCode = host.upstream.issueCode("A", "code-A-2");
   const secondStarted = await host.signIn();
   expect(secondStarted.ok).toBe(true);
@@ -389,7 +509,20 @@ test("A07 stores only protected OAuth secrets, uses absolute ms expiry and keeps
   expect(secondFinished.ok).toBe(true);
   expect(secondFinished.savedAccountId).toBe("A");
   expect(host.authFile.size).toBe(2);
-  expect(host.authRecord("A").subject).toBe("subject-A");
+  const secondAuth = host.authRecord("A");
+  expect(secondAuth.subject).toBe("subject-A");
+  expect(secondAuth.authVersion).not.toBe(firstAuth.authVersion);
+  expect(secondAuth.credentialRef).not.toBe(firstAuth.credentialRef);
+  expect(host.secretStore.map.get(secondAuth.credentialRef)?.accessToken.length ?? 0).toBeGreaterThan(0);
+  const oldLoaderResult = await failedText(() =>
+    oldLoader.fetch("https://omnigravity.invalid/v1/chat/completions", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ model: "gemini-helium-high", messages: [{ role: "user", content: "old loader" }] }),
+    }),
+  );
+  expect(oldLoaderResult.failed).toBe(true);
+  expect(host.upstream.generateCalls.length).toBe(0);
 });
 
 test("A08 never publishes partial login or overwrites the old identity on exchange, refresh, expiry, email, subject or project failures", async () => {
@@ -429,6 +562,13 @@ test("A08 never publishes partial login or overwrites the old identity on exchan
       name: "project-unavailable",
       setup: (host) => host.upstream.setProjectBehavior("A", { projectUnavailable: true }),
       pattern: /project|access|项目|权限/i,
+    },
+    {
+      name: "scope-missing",
+      setup: (host) => {
+        host.upstream.account("A").scopes = ["https://www.googleapis.com/auth/userinfo.email"];
+      },
+      pattern: /scope|cloud-platform|权限|permission/i,
     },
   ];
   for (const item of cases) {
@@ -472,6 +612,7 @@ test("A09 coalesces five concurrent refreshes, uses the new token everywhere, ro
   expect(Math.abs(currentSecret!.expiresAt - (T + 3600_000))).toBeLessThanOrEqual(5_000);
   expect(Math.abs(currentAuth.expires - currentSecret!.expiresAt)).toBeLessThanOrEqual(5_000);
   expect(JSON.stringify({ auth: host.authRecord("B"), secret: host.secretStore.map.get("cred-B-v1") })).toBe(beforeB);
+  expect((host.upstream.refreshCalls[0].redirect) === "manual" || (host.upstream.refreshCalls[0].redirect) === "error").toBe(true);
 
   const oldRefresh = currentSecret!.refreshToken;
   host.clock.set(currentSecret!.expiresAt - 60_000);
@@ -481,6 +622,20 @@ test("A09 coalesces five concurrent refreshes, uses the new token everywhere, ro
   expect(host.upstream.refreshCalls.length).toBe(2);
   expect(after?.refreshToken).toBe(oldRefresh);
   expect(after?.accessToken).not.toBe(currentSecret!.accessToken);
+
+  for (const status of [307, 308]) {
+    const redirectHost = await createFakeHost({ accounts: [accountSeed("A", { expires: T - 1000 }), accountSeed("B")] });
+    const beforeAuth = authSnapshot(redirectHost);
+    const beforeSecret = JSON.stringify(redirectHost.secretStore.map.get("cred-A-v1"));
+    redirectHost.upstream.setRefreshError("A", { status, headers: { location: "https://evil.example/refresh" } });
+    const refreshed = await redirectHost.refresh("A");
+    expect(refreshed.ok).toBe(false);
+    expect(redirectHost.upstream.externalCalls).toEqual([]);
+    expect(redirectHost.upstream.tokenCalls.length).toBe(1);
+    expect((redirectHost.upstream.tokenCalls[0].redirect) === "manual" || (redirectHost.upstream.tokenCalls[0].redirect) === "error").toBe(true);
+    expect(authSnapshot(redirectHost)).toBe(beforeAuth);
+    expect(JSON.stringify(redirectHost.secretStore.map.get("cred-A-v1"))).toBe(beforeSecret);
+  }
 });
 
 test("A10 skips refresh with time left and discards late refresh results after removal or reauthorization", async () => {
@@ -492,6 +647,9 @@ test("A10 skips refresh with time left and discards late refresh results after r
   }
   {
     const host = await createFakeHost({ accounts: [accountSeed("A", { expires: T + 60_000 }), accountSeed("B")] });
+    const oldAuth = host.authRecord("A");
+    const oldSecret = JSON.stringify(host.secretStore.map.get(oldAuth.credentialRef));
+    const oldLoader = await host.loader("A", { skipFresh: true });
     host.upstream.setRefreshDelay("A", 60);
     const pending = host.chat("A", { model: "gemini-helium-high", messages: [{ role: "user", content: "remove during refresh" }] });
     await waitUntil(() => host.upstream.refreshCalls.length === 1, 1500, "refresh in flight");
@@ -500,27 +658,52 @@ test("A10 skips refresh with time left and discards late refresh results after r
     await new Promise((resolve) => setTimeout(resolve, 80));
     expect(host.authFile.has("A")).toBe(false);
     expect(host.accounts.get("A")?.removed).toBe(true);
-    for (const auth of host.authFile.values()) expect(auth.credentialRef).not.toBe("cred-A-v1");
+    for (const auth of host.authFile.values()) expect(auth.credentialRef).not.toBe(oldAuth.credentialRef);
+    const afterSecret = host.secretStore.map.get(oldAuth.credentialRef);
+    expect(afterSecret === undefined || JSON.stringify(afterSecret) === oldSecret).toBe(true);
+    const generateBefore = host.upstream.generateCalls.length;
+    const oldResult = await failedText(() =>
+      oldLoader.fetch("https://omnigravity.invalid/v1/chat/completions", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ model: "gemini-helium-high", messages: [{ role: "user", content: "old loader" }] }),
+      }),
+    );
+    expect(oldResult.failed).toBe(true);
+    expect(host.upstream.generateCalls.length).toBe(generateBefore);
   }
   {
     const host = await createFakeHost({ accounts: [accountSeed("A", { expires: T + 60_000 }), accountSeed("B")] });
+    const oldAuth = host.authRecord("A");
+    const oldLoader = await host.loader("A", { skipFresh: true });
     host.upstream.setRefreshDelay("A", 60);
     const pending = host.chat("A", { model: "gemini-helium-high", messages: [{ role: "user", content: "reauth during refresh" }] });
     await waitUntil(() => host.upstream.refreshCalls.length === 1, 1500, "refresh in flight");
-    await host.reauthorize("A", {
-      authVersion: "v2",
-      credentialRef: "cred-A-v2",
-      accessToken: "access-A-v2",
-      refreshToken: "refresh-A-v2",
-      expires: T + 7200_000,
-    });
+    const code = host.upstream.issueCode("A", "code-reauth");
+    const started = await host.signIn({ account: "A" });
+    expect(started.ok).toBe(true);
+    const finished = await host.completeCallback(started.session!, { code });
+    expect(finished.ok).toBe(true);
+    const newAuth = host.authRecord("A");
+    expect(newAuth.authVersion).not.toBe(oldAuth.authVersion);
+    expect(newAuth.credentialRef).not.toBe(oldAuth.credentialRef);
+    const newSecret = host.secretStore.map.get(newAuth.credentialRef);
+    expect(newSecret?.accessToken.length ?? 0).toBeGreaterThan(0);
     await pending.catch(() => undefined);
     await new Promise((resolve) => setTimeout(resolve, 80));
-    const auth = host.authRecord("A");
-    expect(auth.authVersion).toBe("v2");
-    expect(auth.credentialRef).toBe("cred-A-v2");
-    expect(auth.expires).toBe(T + 7200_000);
-    expect(host.secretStore.map.get("cred-A-v2")?.accessToken).toBe("access-A-v2");
+    const finalAuth = host.authRecord("A");
+    expect(finalAuth.authVersion).toBe(newAuth.authVersion);
+    expect(finalAuth.credentialRef).toBe(newAuth.credentialRef);
+    expect(host.secretStore.map.get(newAuth.credentialRef)?.accessToken).toBe(newSecret?.accessToken);
+    expect(host.authFile.size).toBe(2);
+    const oldResult = await failedText(() =>
+      oldLoader.fetch("https://omnigravity.invalid/v1/chat/completions", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ model: "gemini-helium-high", messages: [{ role: "user", content: "old loader" }] }),
+      }),
+    );
+    expect(oldResult.failed).toBe(true);
   }
 });
 
@@ -583,6 +766,19 @@ test("A12 treats refresh timeout/5xx as temporary, keeps login and backoff, and 
       expect(host.upstream.generateCalls.length).toBe(0);
     }
   }
+
+  const host = await createFakeHost({ accounts: [accountSeed("A", { expires: T - 1000 }), accountSeed("B")] });
+  const expiredAuth = host.authRecord("A");
+  const expiredResult = await failedText(() =>
+    host.chat(
+      "A",
+      { model: "gemini-helium-high", messages: [{ role: "user", content: "expired old value" }] },
+      { authOverride: expiredAuth, skipFresh: true },
+    ),
+  );
+  expect(expiredResult.failed).toBe(true);
+  expect(host.upstream.generateCalls.length).toBe(0);
+  expect(host.upstream.tokenCalls.length).toBe(0);
 });
 
 test("A13 fails closed when the secret store is unavailable, read-only, plaintext-only or host auth writes are refused", async () => {
@@ -639,8 +835,27 @@ test("A13 fails closed when the secret store is unavailable, read-only, plaintex
     expect(backup).not.toContain("refresh-");
   }
   {
+    const host = await createFakeHost({ runtime: { secretStore: undefined } });
+    const before = authSnapshot(host);
+    host.upstream.issueCode("A", "code-A-nostore");
+    const started = await host.signIn();
+    let errorText = started.error ?? "";
+    if (started.ok) {
+      const finished = await host.completeCallback(started.session!, { code: "code-A-nostore" });
+      expect(finished.ok).toBe(false);
+      errorText += ` ${finished.error ?? ""} ${finished.code ?? ""}`;
+    }
+    expect(errorText).toMatch(/secret|store|credential|unavailable|凭据/i);
+    expect(authSnapshot(host)).toBe(before);
+    expect(host.secretInAuthFile).toBe(false);
+    const generateBefore = host.upstream.generateCalls.length;
+    await expect(host.chat("A", { model: "gemini-helium-high", messages: [{ role: "user", content: "no store" }] })).rejects.toThrow();
+    expect(host.upstream.generateCalls.length).toBe(generateBefore);
+  }
+  {
     const host = await createFakeHost({ authWriteRefused: true });
     const before = authSnapshot(host);
+    const beforeSecrets = JSON.stringify(Array.from(host.secretStore.map.entries()));
     host.upstream.issueCode("A", "code-A-refused");
     const started = await host.signIn();
     let errorText = started.error ?? "";
@@ -651,6 +866,8 @@ test("A13 fails closed when the secret store is unavailable, read-only, plaintex
     }
     expect(errorText).toMatch(/auth|store|write|refus|保存|凭据/i);
     expect(authSnapshot(host)).toBe(before);
+    expect(JSON.stringify(Array.from(host.secretStore.map.entries()))).toBe(beforeSecrets);
+    expect(host.secretStore.map.has("og-cred-subject-A")).toBe(false);
     expect(host.secretInAuthFile).toBe(false);
   }
 });
@@ -667,18 +884,28 @@ test("A14 invalidates a signed-out account's credential, catalog, quota, cooldow
   await host.usage("A");
   await host.chat("A", { model: "gemini-old-only", messages: [{ role: "user", content: "before logout" }] });
   const oldAuth = host.authRecord("A");
+  const oldLoader = await host.loader("A");
   const generateBefore = host.upstream.generateCalls.length;
   host.signOut("A");
   expect(host.authFile.has("A")).toBe(false);
   await expect(host.models("A")).rejects.toThrow();
   await expect(host.chat("A", { model: "gemini-old-only", messages: [{ role: "user", content: "fixed A" }] })).rejects.toThrow();
-  await expect(
+  const oldAuthResult = await failedText(() =>
     host.chat(
       "A",
       { model: "gemini-old-only", messages: [{ role: "user", content: "old auth" }] },
       { authOverride: oldAuth, skipFresh: true },
     ),
-  ).rejects.toThrow();
+  );
+  expect(oldAuthResult.failed).toBe(true);
+  const oldLoaderResult = await failedText(() =>
+    oldLoader.fetch("https://omnigravity.invalid/v1/chat/completions", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ model: "gemini-old-only", messages: [{ role: "user", content: "old loader" }] }),
+    }),
+  );
+  expect(oldLoaderResult.failed).toBe(true);
   expect(host.upstream.generateCalls.length).toBe(generateBefore);
 
   const modelsB = await host.models("B");
@@ -687,16 +914,35 @@ test("A14 invalidates a signed-out account's credential, catalog, quota, cooldow
   expect(responseB).toBeInstanceOf(Response);
   expect(host.upstream.generateCalls.at(-1)?.accountId).toBe("B");
 
-  await host.reauthorize("A", { authVersion: "v2", credentialRef: "cred-A-v2", accessToken: "access-A-v2", refreshToken: "refresh-A-v2" });
   host.upstream.setModelsResponse("A", {
     models: { "gemini-helium-high": { displayName: "Gemini Helium (High)" } },
     agentModelSorts: [{ groups: [{ modelIds: ["gemini-helium-high"] }] }],
   });
+  const code = host.upstream.issueCode("A", "code-A-relogin");
+  const started = await host.signIn({ account: "A" });
+  expect(started.ok).toBe(true);
+  const finished = await host.completeCallback(started.session!, { code });
+  expect(finished.ok).toBe(true);
+  const newAuth = host.authRecord("A");
+  expect(newAuth.authVersion).not.toBe(oldAuth.authVersion);
+  expect(newAuth.credentialRef).not.toBe(oldAuth.credentialRef);
   const modelsAfter = await host.models("A");
   expect(Object.keys(modelsAfter)).toContain("gemini-helium-high");
   expect(Object.keys(modelsAfter)).not.toContain("gemini-old-only");
+  const oldLoaderAfter = await failedText(() =>
+    oldLoader.fetch("https://omnigravity.invalid/v1/chat/completions", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ model: "gemini-helium-high", messages: [{ role: "user", content: "stale loader" }] }),
+    }),
+  );
+  expect(oldLoaderAfter.failed).toBe(true);
   const responseA = await host.chat("A", { model: "gemini-helium-high", messages: [{ role: "user", content: "new A" }] });
   expect(responseA).toBeInstanceOf(Response);
+  expect(host.upstream.generateCalls.at(-1)?.accountId).toBe("A");
+  expect(host.upstream.generateCalls.at(-1)?.accessToken).toBe(
+    host.secretStore.map.get(newAuth.credentialRef)?.accessToken,
+  );
 });
 
 test("A15 reauthorizes the same subject in an empty cloud volume and works after the local machine is gone", async () => {
@@ -760,4 +1006,20 @@ test("A16 reports local accounts without cloud app permission as blocked with ze
   expect(text).not.toMatch(/DPAPI|粘贴令牌|install agy|agy-cli/i);
   expect(host.upstream.calls.length).toBe(0);
   expect(host.upstream.externalCalls).toEqual([]);
+
+  const existingHost = await createFakeHost({ oauthApp: null });
+  for (const action of [
+    () => existingHost.models("A"),
+    () => existingHost.usage("A"),
+    () => existingHost.chat("A", { model: "gemini-helium-high", messages: [{ role: "user", content: "local only" }] }),
+  ]) {
+    const result = await failedText(action);
+    expect(result.failed).toBe(true);
+    expect(result.text).toMatch(/cloud|云端|app|应用|authorization|授权|permission/i);
+    expect(result.text).not.toMatch(/DPAPI|粘贴令牌|install agy|agy-cli/i);
+  }
+  expect(existingHost.upstream.modelsCalls.length).toBe(0);
+  expect(existingHost.upstream.quotaCalls.length).toBe(0);
+  expect(existingHost.upstream.generateCalls.length).toBe(0);
+  expect(existingHost.upstream.externalCalls).toEqual([]);
 });

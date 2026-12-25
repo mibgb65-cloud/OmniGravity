@@ -44,6 +44,8 @@ export interface FakeHostOptions {
   accounts?: AccountSeed[];
   loadTwice?: boolean;
   authWriteRefused?: boolean;
+  pluginOptions?: Record<string, unknown>;
+  settingsReadError?: boolean;
 }
 
 export interface HostAccountState {
@@ -110,7 +112,11 @@ export class FakeMagpieHost {
   secretInAuthFile = false;
   authFileWrites = 0;
   pendingAuthWrites: Array<{ path: { id: string }; body: Record<string, unknown> }> = [];
+  configError?: unknown;
+  readonly pluginOptions: Record<string, unknown>;
+  readonly settings: Record<string, unknown>;
   private authWriteRefused: boolean;
+  private settingsReadError: boolean;
   private activeAccountId?: string;
   private readonly client: NonNullable<MagpiePluginInput["client"]>;
   private readonly logger: Logger;
@@ -133,6 +139,9 @@ export class FakeMagpieHost {
     this.secretStore = options.secretStore ?? new FakeSecretStore();
     this.hostCapabilities = options.hostCapabilities ?? baseHostCapabilities();
     this.authWriteRefused = options.authWriteRefused ?? false;
+    this.pluginOptions = structuredClone((options.pluginOptions ?? options.settings ?? {}) as Record<string, unknown>);
+    this.settings = structuredClone((options.settings ?? {}) as unknown as Record<string, unknown>);
+    this.settingsReadError = options.settingsReadError ?? false;
     this.logger = {
       debug: (...args: unknown[]) => this.logs.push(`DEBUG ${args.map(String).join(" ")}`),
       info: (...args: unknown[]) => this.logs.push(`INFO ${args.map(String).join(" ")}`),
@@ -140,23 +149,31 @@ export class FakeMagpieHost {
       error: (...args: unknown[]) => this.logs.push(`ERROR ${args.map(String).join(" ")}`),
     };
     this.client = this.makeClient();
+    const readSettings = (): Record<string, unknown> => {
+      if (this.settingsReadError) {
+        throw failure("configuration_unavailable", 500, "配置不可用：无法读取 Magpie 插件设置 (configuration unavailable)");
+      }
+      return structuredClone(this.settings);
+    };
     const runtime: RuntimeDeps = {
       now: this.clock.now,
       transport: this.upstream.transport,
       secretStore: this.secretStore,
       oauthApp: options.oauthApp === undefined ? TEST_OAUTH_APP : options.oauthApp,
-      settings: options.settings ?? {},
       endpoints: FIXED_ENDPOINTS,
       logger: this.logger,
-      host: this.hostCapabilities,
       ...(options.runtime ?? {}),
     };
     this.pluginInput = {
       client: this.client,
       magpie: {
-        option: () => false,
-        options: () => ({}),
+        option: (provider: string, key: string) => {
+          const values = readSettings();
+          return key in values ? values[key] : false;
+        },
+        options: (_provider: string) => readSettings(),
         account: () => PROVIDER_ID,
+        hostCapabilities: this.hostCapabilities,
         cardActions: true,
         askedOnlySearches: true,
         chatSearches: true,
@@ -171,9 +188,13 @@ export class FakeMagpieHost {
     for (const seed of seeds) {
       this.seedAccount(seed);
     }
-    this.plugin = await OmniGravityPlugin(this.pluginInput);
+    this.plugin = await OmniGravityPlugin(this.pluginInput, this.pluginOptions);
     this.plugins.push(this.plugin);
-    await this.plugin.config?.(this.config);
+    try {
+      await this.plugin.config?.(this.config);
+    } catch (error) {
+      this.configError = error;
+    }
     if (options.loadTwice) {
       await this.loadTwice();
     }
@@ -247,9 +268,13 @@ export class FakeMagpieHost {
   }
 
   async loadTwice(): Promise<PluginHooks[]> {
-    const second = await OmniGravityPlugin(this.pluginInput);
+    const second = await OmniGravityPlugin(this.pluginInput, this.pluginOptions);
     this.plugins.push(second);
-    await second.config?.(this.config);
+    try {
+      await second.config?.(this.config);
+    } catch (error) {
+      this.configError = error;
+    }
     return [this.plugin, second];
   }
 
@@ -601,11 +626,21 @@ export class FakeMagpieHost {
     accountId: string,
     options: { authOverride?: AuthRecord; skipFresh?: boolean } = {},
   ): Promise<{ apiKey: string; baseURL: string; fetch: (url: string | URL | Request, init?: RequestInit) => Promise<Response> }> {
-    const auth = options.authOverride ?? (options.skipFresh ? this.authRecord(accountId) : await this.fresh(accountId));
+    const baseAuth = options.authOverride ?? (options.skipFresh ? this.authRecord(accountId) : await this.fresh(accountId));
+    const staleDelivery = options.authOverride !== undefined;
     return this.runInAccount(accountId, async () => {
       const loader = this.plugin.auth?.loader;
       if (typeof loader !== "function") throw new Error("auth.loader hook missing");
-      return loader(async () => structuredClone(auth), this.providerEntry());
+      const getAuth = async (): Promise<AuthRecord> => {
+        if (staleDelivery) return structuredClone(baseAuth);
+        const current = this.authFile.get(accountId);
+        if (!current) throw failure("account_removed", 404, `account ${accountId} is not signed in`);
+        if (current.credentialRef !== baseAuth.credentialRef || current.authVersion !== baseAuth.authVersion) {
+          throw failure("auth_changed", 401, "host auth identity changed", { category: "auth" });
+        }
+        return structuredClone(current);
+      };
+      return loader(getAuth, this.providerEntry());
     });
   }
 
@@ -638,11 +673,7 @@ export class FakeMagpieHost {
   }
 
   signOut(accountId: string): void {
-    const auth = this.authFile.get(accountId);
     this.authFile.delete(accountId);
-    if (auth?.credentialRef) {
-      this.secretStore.map.delete(auth.credentialRef);
-    }
     const state = this.accounts.get(accountId);
     if (state) {
       state.removed = true;
@@ -663,41 +694,7 @@ export class FakeMagpieHost {
     if (state) state.authState = authState;
   }
 
-  async reauthorize(
-    accountId: string,
-    overrides: Partial<AccountSeed> & { authVersion?: string; credentialRef?: string; accessToken?: string; refreshToken?: string; expires?: number } = {},
-  ): Promise<AuthRecord> {
-    const existing = this.authFile.get(accountId);
-    const upstreamAccount = this.upstream.account(accountId);
-    const authVersion = overrides.authVersion ?? `v${Number.parseInt((existing?.authVersion ?? "v1").replace(/\D/g, ""), 10) + 1 || 2}`;
-    const credentialRef = overrides.credentialRef ?? `cred-${accountId}-${authVersion}`;
-    const accessToken = overrides.accessToken ?? `access-${accountId}-${authVersion}`;
-    const refreshToken = overrides.refreshToken ?? `refresh-${accountId}-${authVersion}`;
-    const expires = overrides.expires ?? this.clock.now() + 3600_000;
-    const seed = accountSeed(accountId, {
-      subject: overrides.subject ?? existing?.subject ?? upstreamAccount.subject,
-      email: overrides.email ?? existing?.email ?? upstreamAccount.email,
-      project: overrides.project ?? existing?.project ?? upstreamAccount.project,
-      plan: overrides.plan ?? existing?.plan ?? upstreamAccount.plan,
-      tier: overrides.tier ?? existing?.tier ?? upstreamAccount.tier,
-      authVersion,
-      credentialRef,
-      accessToken,
-      refreshToken,
-      expires,
-      scopes: overrides.scopes ?? existing?.scopes ?? upstreamAccount.scopes,
-    });
-    Object.assign(upstreamAccount, seed, {
-      accessTokens: new Set([accessToken]),
-      refreshTokens: new Set([refreshToken]),
-      revoked: false,
-    });
-    this.secretStore.seed(credentialRef, { accessToken, refreshToken, expiresAt: expires });
-    this.seedAccount(seed);
-    this.renewBackoff.delete(accountId);
-    this.removedAccounts.delete(accountId);
-    return this.authRecord(accountId);
-  }
+
 }
 
 export async function createFakeHost(options: FakeHostOptions = {}): Promise<FakeMagpieHost> {

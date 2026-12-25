@@ -28,6 +28,7 @@ export interface UpstreamCall {
   json?: unknown;
   form?: URLSearchParams;
   signal?: AbortSignal;
+  redirect?: string;
 }
 
 export interface GenerateCall extends UpstreamCall {
@@ -93,6 +94,8 @@ export interface UpstreamAccount extends AccountSeed {
   projectOverride?: Partial<{ project: string; tier: string; plan: string; allowedTiers: unknown[]; onboardDone: boolean }>;
   modelsError?: "timeout" | UpstreamErrorConfig | null;
   quotaError?: "timeout" | UpstreamErrorConfig | null;
+  modelsHandler?: (call: ModelsCall) => Promise<Response> | Response;
+  quotaHandler?: (call: QuotaCall) => Promise<Response> | Response;
   generateHandler?: (call: GenerateCall) => Promise<Response> | Response;
 }
 
@@ -130,6 +133,7 @@ export class FakeUpstream {
   private readonly consumedCodes = new Set<string>();
   private codeCounter = 0;
   private globalGenerateHandler?: (call: GenerateCall) => Promise<Response> | Response;
+  private readonly transportFaults: Array<{ match: (url: string, init?: RequestInit) => boolean; error: Error }> = [];
 
   constructor(seeds: AccountSeed[] = [accountSeed("A"), accountSeed("B")]) {
     for (const seed of seeds) this.registerAccount(seed);
@@ -231,6 +235,22 @@ export class FakeUpstream {
     this.account(accountId).quotaError = error ?? undefined;
   }
 
+  setModelsHandler(accountId: string, handler: ((call: ModelsCall) => Promise<Response> | Response) | undefined): void {
+    this.account(accountId).modelsHandler = handler;
+  }
+
+  setQuotaHandler(accountId: string, handler: ((call: QuotaCall) => Promise<Response> | Response) | undefined): void {
+    this.account(accountId).quotaHandler = handler;
+  }
+
+  addTransportFault(match: (url: string, init?: RequestInit) => boolean, error: Error): void {
+    this.transportFaults.push({ match, error });
+  }
+
+  clearTransportFaults(): void {
+    this.transportFaults.length = 0;
+  }
+
   setGenerateHandler(accountId: string | "*", handler: ((call: GenerateCall) => Promise<Response> | Response) | undefined): void {
     if (accountId === "*") {
       this.globalGenerateHandler = handler;
@@ -318,6 +338,7 @@ export class FakeUpstream {
       headers,
       bodyText,
       signal,
+      redirect: init?.redirect,
     };
     if (call.bodyText && call.bodyText.trim().startsWith("{")) {
       try {
@@ -334,6 +355,9 @@ export class FakeUpstream {
     if (!KNOWN_ORIGINS.has(url.origin)) {
       this.externalCalls.push(urlString);
       throw new ExternalNetworkDeniedError(urlString);
+    }
+    for (const fault of this.transportFaults) {
+      if (fault.match(urlString, init)) throw fault.error;
     }
     if (signal?.aborted) throw abortError();
 
@@ -502,6 +526,7 @@ export class FakeUpstream {
       entitlement: body.entitlement,
     };
     this.modelsCalls.push(modelsCall);
+    if (account.modelsHandler) return account.modelsHandler(modelsCall);
     if (account.modelsError === "timeout") throw timeoutError();
     if (account.modelsError && typeof account.modelsError === "object") {
       return errorJson(account.modelsError.status, account.modelsError.body ?? { error: { code: account.modelsError.status } }, account.modelsError.headers);
@@ -518,7 +543,9 @@ export class FakeUpstream {
     const account = this.findAccountByAccess(bearer);
     if (!account) return errorJson(401, { error: "unauthorized" });
     const body = (call.json ?? {}) as { project?: string };
-    this.quotaCalls.push({ ...call, accountId: account.id, project: body.project });
+    const quotaCall: QuotaCall = { ...call, accountId: account.id, project: body.project };
+    this.quotaCalls.push(quotaCall);
+    if (account.quotaHandler) return account.quotaHandler(quotaCall);
     if (account.quotaError === "timeout") throw timeoutError();
     if (account.quotaError && typeof account.quotaError === "object") {
       return errorJson(account.quotaError.status, account.quotaError.body ?? { error: { code: account.quotaError.status } }, account.quotaError.headers);

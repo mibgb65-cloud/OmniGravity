@@ -13,7 +13,14 @@ import { SignatureStore } from "../src/inference/tools";
 import { isPluginError } from "../src/errors";
 import type { PluginError } from "../src/errors";
 import { createFakeHost } from "./helpers/fake_host";
-import { jsonResponse, sseFrame, sseResponse, textResponse, availableModelsRaw } from "./helpers/fixtures";
+import {
+  accountSeed,
+  availableModelsRaw,
+  jsonResponse,
+  sseFrame,
+  sseResponse,
+  textResponse,
+} from "./helpers/fixtures";
 import { deferred, waitUntil, withTimeout } from "./helpers/async";
 import { installConsoleCapture } from "./helpers/env";
 import { T } from "./helpers/clock";
@@ -30,6 +37,47 @@ function expectPluginFailure(fn: () => unknown, status?: number, codePattern?: R
     throw error;
   }
   throw new Error("expected plugin failure");
+}
+
+function collectStrings(value: unknown): string[] {
+  if (typeof value === "string") return [value];
+  if (Array.isArray(value)) return value.flatMap((item) => collectStrings(item));
+  if (value && typeof value === "object") {
+    return Object.values(value as Record<string, unknown>).flatMap((item) => collectStrings(item));
+  }
+  return [];
+}
+
+function functionResponseStrings(envelope: Record<string, unknown>): string[] {
+  const request = envelope.request as Record<string, unknown> | undefined;
+  const contents = Array.isArray(request?.contents) ? (request.contents as any[]) : [];
+  const responses = contents
+    .flatMap((content) => (Array.isArray(content?.parts) ? content.parts : []))
+    .map((part: any) => part?.functionResponse)
+    .filter(Boolean);
+  return responses.flatMap((response: any) => collectStrings(response.response));
+}
+
+function modelToolCallPart(envelope: Record<string, unknown>): any {
+  const request = envelope.request as Record<string, unknown> | undefined;
+  const contents = Array.isArray(request?.contents) ? (request.contents as any[]) : [];
+  for (const content of contents) {
+    if (content?.role !== "model") continue;
+    for (const part of content.parts ?? []) {
+      if (part?.functionCall) return part;
+    }
+  }
+  return undefined;
+}
+
+async function rejectedOr4xx(fn: () => Promise<Response>): Promise<boolean> {
+  try {
+    const response = await fn();
+    await response.text().catch(() => undefined);
+    return response.status >= 400;
+  } catch {
+    return true;
+  }
 }
 
 const WEATHER_TOOL = {
@@ -313,6 +361,28 @@ test("P05 streams incremental SSE across byte-split UTF-8 with one id, one termi
       // stream may already be closed
     }
   }
+
+  const tailHost = await createFakeHost();
+  tailHost.upstream.setModelsResponse("A", availableModelsRaw(["gemini-helium-high"]));
+  tailHost.upstream.setGenerateHandler("A", () =>
+    sseResponse(
+      sseFrame({
+        response: {
+          candidates: [{ content: { parts: [{ text: "好" }] }, finishReason: "STOP" }],
+          usageMetadata: { promptTokenCount: 10, candidatesTokenCount: 3, thoughtsTokenCount: 2, totalTokenCount: 15 },
+        },
+      }) + "data: [DONE]",
+    ),
+  );
+  const tailResponse = await tailHost.chat("A", {
+    model: "gemini-helium-high",
+    stream: true,
+    messages: [{ role: "user", content: "tail done" }],
+  });
+  expect(tailResponse.status).toBe(200);
+  const tailText = await tailResponse.text();
+  expect(tailText.split("data: [DONE]").length - 1).toBe(1);
+  expect(tailText).toContain("finish_reason");
 });
 
 function indexOfBytes(haystack: Uint8Array, needle: Uint8Array): number {
@@ -374,11 +444,26 @@ test("P06 rejects invalid upstream JSON before delivery with 502 and ends broken
 
   host.upstream.setGenerateHandler("A", () => sseResponse("data: [DONE]\n\n"));
   const doneOnly = await host.chat("A", { ...request, stream: true });
-  if (doneOnly.status !== 502) {
-    const body = await doneOnly.text().catch(() => "");
-    expect(body).not.toContain("finish_reason");
-    expect(body).not.toContain("[DONE]");
-  }
+  expect(doneOnly.status).toBe(502);
+  const doneOnlyBody = await doneOnly.text().catch(() => "");
+  expect(doneOnlyBody).not.toContain("[DONE]");
+
+  host.upstream.setGenerateHandler("A", () => sseResponse(""));
+  const emptyStream = await host.chat("A", { ...request, stream: true });
+  expect(emptyStream.status).toBe(502);
+
+  const sentinel = "access-1";
+  host.upstream.setGenerateHandler("A", () =>
+    jsonResponse({
+      response: {
+        candidates: [{ content: { parts: [{ text: "x" }] }, finishReason: `WHAT-${sentinel}` }],
+      },
+    }),
+  );
+  const unknownFinish = await host.chat("A", request);
+  expect(unknownFinish.status).toBe(502);
+  const unknownText = await unknownFinish.text();
+  expect(unknownText).not.toContain(sentinel);
 
   const generateBefore = host.upstream.generateCalls.length;
   host.upstream.setGenerateHandler("A", () => {
@@ -393,13 +478,16 @@ test("P06 rejects invalid upstream JSON before delivery with 502 and ends broken
   const broken = await host.chat("A", { ...request, stream: true });
   expect(broken.status).toBe(200);
   let brokenText = "";
+  let brokenError = "";
   try {
     brokenText = await broken.text();
-  } catch {
-    // stream error is expected after delivery
+  } catch (error) {
+    brokenError = error instanceof Error ? `${error.message} ${String(error.stack ?? "")}` : String(error);
   }
   expect(brokenText).not.toContain("finish_reason");
   expect(brokenText).not.toContain("[DONE]");
+  expect(brokenText).not.toContain(sentinel);
+  expect(brokenError).not.toContain(sentinel);
   expect(host.upstream.generateCalls.length).toBe(generateBefore + 1);
 });
 
@@ -448,6 +536,39 @@ test("P07 bounds oversized JSON, SSE lines, cumulative text and tool-call counts
   expectPluginFailure(() => {
     callsAssembler.accept({ response: { candidates: [{ content: { parts: manyCalls }, finishReason: "STOP" }] } });
   }, 502, /invalid_upstream_response|invalid_response/);
+
+  const bigChunk = "q".repeat(1024 * 1024);
+  const multiLineEvent =
+    `data: {"response":\n` +
+    `data: {"candidates":\n` +
+    `data: [{"content":\n` +
+    `data: {"parts":[{"text":"${bigChunk}"},\n` +
+    `data: {"text":"${bigChunk}"},\n` +
+    `data: {"text":"${bigChunk}"}]},"finishReason":"STOP"}]}}\n\n`;
+  const boundHost = await createFakeHost();
+  boundHost.upstream.setModelsResponse("A", availableModelsRaw(["gemini-helium-high"]));
+  boundHost.upstream.setGenerateHandler("A", () => sseResponse(multiLineEvent));
+  let bounded = false;
+  try {
+    const response = await boundHost.chat("A", {
+      model: "gemini-helium-high",
+      stream: true,
+      messages: [{ role: "user", content: "multiline bound" }],
+    });
+    if (response.status >= 400) {
+      bounded = true;
+    } else {
+      try {
+        const text = await response.text();
+        bounded = !text.includes("finish_reason") && !text.includes("[DONE]");
+      } catch {
+        bounded = true;
+      }
+    }
+  } catch {
+    bounded = true;
+  }
+  expect(bounded).toBe(true);
 });
 
 test("P08 applies backpressure, cancels upstream on disconnect, times out distinguishably and recovers for the next request", async () => {
@@ -555,6 +676,83 @@ test("P08 applies backpressure, cancels upstream on disconnect, times out distin
   expect(recoveredText).toContain("ok");
   expect(recoveredText).toContain("finish_reason");
   expect(recoveredText).toContain("[DONE]");
+
+  {
+    const host = await createFakeHost({ settings: { requestTimeoutMs: 40 } });
+    host.upstream.setModelsResponse("A", availableModelsRaw(["gemini-helium-high"]));
+    let cancelledUpstream = false;
+    host.upstream.setGenerateHandler("A", () => {
+      const stream = new ReadableStream<Uint8Array>({
+        start(controller) {
+          controller.enqueue(
+            encoder.encode(sseFrame({ response: { candidates: [{ content: { parts: [{ text: "first" }] } }] } })),
+          );
+        },
+        cancel() {
+          cancelledUpstream = true;
+        },
+      });
+      return new Response(stream, { status: 200, headers: { "content-type": "text/event-stream" } });
+    });
+    let timedOut = false;
+    try {
+      const response = await withTimeout(
+        host.chat("A", { model: "gemini-helium-high", stream: true, messages: [{ role: "user", content: "timeout" }] }),
+        800,
+        "plugin stream request timeout",
+      );
+      if (response.status >= 400) {
+        timedOut = true;
+      } else {
+        const text = await withTimeout(response.text().catch(() => ""), 800, "plugin stream body timeout");
+        timedOut = /timeout|timed out|504|408/i.test(text) || text.length === 0;
+      }
+    } catch (error) {
+      timedOut = true;
+      expect(String(error)).toMatch(/timeout|timed out|abort|504|408/i);
+    }
+    expect(timedOut).toBe(true);
+    await waitUntil(() => cancelledUpstream, 1000, "upstream cancelled on plugin timeout");
+    host.upstream.setGenerateHandler("A", () =>
+      jsonResponse({ response: { candidates: [{ content: { parts: [{ text: "ok" }] }, finishReason: "STOP" }] } }),
+    );
+    const after = await withTimeout(
+      host.chat("A", { model: "gemini-helium-high", messages: [{ role: "user", content: "after timeout" }] }),
+      800,
+      "plugin recovery after timeout",
+    );
+    expect(after.status).toBe(200);
+  }
+
+  {
+    const host = await createFakeHost({ settings: { requestTimeoutMs: 40 } });
+    host.upstream.setModelsResponse("A", availableModelsRaw(["gemini-helium-high"]));
+    let cancelledJson = false;
+    host.upstream.setGenerateHandler("A", () => {
+      const stream = new ReadableStream<Uint8Array>({
+        start(controller) {
+          controller.enqueue(encoder.encode('{"response":{"candidates":['));
+        },
+        cancel() {
+          cancelledJson = true;
+        },
+      });
+      return new Response(stream, { status: 200, headers: { "content-type": "application/json" } });
+    });
+    let jsonTimedOut = false;
+    try {
+      const response = await withTimeout(
+        host.chat("A", { model: "gemini-helium-high", messages: [{ role: "user", content: "json timeout" }] }),
+        800,
+        "plugin JSON request timeout",
+      );
+      jsonTimedOut = response.status >= 400;
+    } catch {
+      jsonTimedOut = true;
+    }
+    expect(jsonTimedOut).toBe(true);
+    await waitUntil(() => cancelledJson, 1000, "upstream JSON cancelled on plugin timeout");
+  }
 });
 
 test("P09 maps tool_choice modes, preserves tool schema constraints and rejects undeclared or malformed tool inputs with 400", () => {
@@ -696,6 +894,7 @@ test("P10 delivers two function calls once in order with assigned IDs, parseable
   expect(streamedCalls[1].id.length).toBeGreaterThan(0);
   expect(streamedCalls[1].id).not.toBe("call-1");
   expect(streamedCalls.map((call) => call.function.name)).toEqual(["weather", "time"]);
+  expect(streamedCalls.map((call) => call.index)).toEqual([0, 1]);
   for (const call of streamedCalls) expect(typeof JSON.parse(call.function.arguments)).toBe("object");
   expect(finish).toBe("tool_calls");
   expect(text.split("[DONE]").length - 1).toBe(1);
@@ -785,9 +984,104 @@ test("P11 sends functionResponse and restores the real signature for the same id
     expect(allLogs).not.toContain(signatureSentinel);
     expect(JSON.stringify(host.authJson())).not.toContain(signatureSentinel);
     expect(host.secretInAuthFile).toBe(false);
+
+    const third = await host.chat("A", {
+      model: "gemini-helium-high",
+      tools: [WEATHER_TOOL],
+      messages: [
+        { role: "user", content: "weather in Beijing?" },
+        {
+          role: "assistant",
+          content: null,
+          tool_calls: [
+            {
+              id: "call-1",
+              type: "function",
+              function: { name: "weather", arguments: '{"city":"Beijing"}' },
+              extra_content: { google: { thought_signature: signatureSentinel } },
+            },
+          ],
+        },
+        { role: "tool", tool_call_id: "call-1", content: '{"temp":21}' },
+      ],
+    });
+    expect(third.status).toBe(200);
+    const thirdEnvelope = host.upstream.generateCalls[2].envelope as Record<string, unknown>;
+    expect(modelToolCallPart(thirdEnvelope)?.thoughtSignature).toBe(signatureSentinel);
   } finally {
     capture.restore();
   }
+
+  const streamHost = await createFakeHost();
+  streamHost.upstream.setModelsResponse("A", availableModelsRaw(["gemini-helium-high"]));
+  const lateSignature = "sig-late-sentinel";
+  let streamCall = 0;
+  streamHost.upstream.setGenerateHandler("A", () => {
+    streamCall += 1;
+    if (streamCall === 1) {
+      return sseResponse(
+        sseFrame({
+          response: {
+            candidates: [
+              {
+                content: {
+                  parts: [
+                    { functionCall: { id: "call-stream", name: "weather", args: { city: "Paris" } } },
+                  ],
+                },
+              },
+            ],
+          },
+        }) +
+          sseFrame({
+            response: {
+              candidates: [
+                {
+                  content: { parts: [{ thoughtSignature: lateSignature }] },
+                  finishReason: "STOP",
+                },
+              ],
+            },
+          }),
+      );
+    }
+    return jsonResponse({
+      response: { candidates: [{ content: { parts: [{ text: "stream done" }] }, finishReason: "STOP" }] },
+    });
+  });
+  const streamed = await streamHost.chat("A", {
+    model: "gemini-helium-high",
+    stream: true,
+    tools: [WEATHER_TOOL],
+    messages: [{ role: "user", content: "stream session" }],
+  });
+  expect(streamed.status).toBe(200);
+  const streamedText = await streamed.text();
+  expect(streamedText).toContain("call-stream");
+  const streamSecond = await streamHost.chat("A", {
+    model: "gemini-helium-high",
+    tools: [WEATHER_TOOL],
+    messages: [
+      { role: "user", content: "stream session" },
+      {
+        role: "assistant",
+        content: null,
+        tool_calls: [
+          {
+            id: "call-stream",
+            type: "function",
+            function: { name: "weather", arguments: '{"city":"Paris"}' },
+          },
+        ],
+      },
+      { role: "tool", tool_call_id: "call-stream", content: '{"temp":10}' },
+    ],
+  });
+  expect(streamSecond.status).toBe(200);
+  expect(streamHost.upstream.generateCalls.length).toBe(2);
+  expect(
+    modelToolCallPart(streamHost.upstream.generateCalls[1].envelope as Record<string, unknown>)?.thoughtSignature,
+  ).toBe(lateSignature);
 });
 
 test("P12 rejects orphan, duplicate and unsafe continuations and never borrows signatures across identity, model, parameters or expiry", async () => {
@@ -803,12 +1097,21 @@ test("P12 rejects orphan, duplicate and unsafe continuations and never borrows s
       expiresAt: T + 3600_000,
     },
   ]);
-  const messages = (withResult = true) => [
+  const messages = (withResult = true, inlineSignature?: string) => [
     { role: "user", content: "weather in Beijing?" },
     {
       role: "assistant",
       content: null,
-      tool_calls: [{ id: "call-1", type: "function", function: { name: "weather", arguments: '{"city":"Beijing"}' } }],
+      tool_calls: [
+        {
+          id: "call-1",
+          type: "function",
+          function: { name: "weather", arguments: '{"city":"Beijing"}' },
+          ...(inlineSignature
+            ? { extra_content: { google: { thought_signature: inlineSignature } } }
+            : {}),
+        },
+      ],
     },
     ...(withResult ? [{ role: "tool", tool_call_id: "call-1", content: '{"temp":20}' }] : []),
   ];
@@ -883,29 +1186,67 @@ test("P12 rejects orphan, duplicate and unsafe continuations and never borrows s
   const valid = build();
   expect(JSON.stringify(valid.envelope)).toContain(signature);
 
-  const host = await createFakeHost();
-  host.upstream.setModelsResponse("A", availableModelsRaw(["gemini-helium-high"]));
-  host.upstream.setGenerateHandler("A", () =>
-    jsonResponse({
-      response: {
-        candidates: [
-          {
-            content: {
-              parts: [{ functionCall: { id: "call-1", name: "weather", args: { city: "Beijing" } }, thoughtSignature: "sig-host" }],
-            },
-            finishReason: "STOP",
-          },
-        ],
-      },
-    }),
+  expectPluginFailure(
+    () =>
+      build({
+        request: { messages: messages(true, "different-inline-signature") },
+      }),
+    400,
+    /invalid_request|signature|invalid_tool|conflict/,
   );
+
+  expectPluginFailure(
+    () =>
+      buildGenerateRequest({
+        request: {
+          model: "gemini-helium-high",
+          tools: [WEATHER_TOOL],
+          messages: messages(true, "forged-inline-signature"),
+        },
+        upstreamModel: "gemini-helium-high",
+        project: "project-A",
+        stream: false,
+        accountKey: "A",
+        signatures: new SignatureStore(),
+        now: T,
+      }),
+    400,
+    /invalid_request|signature|invalid_tool/,
+  );
+
+  const host = await createFakeHost({ accounts: [accountSeed("A", { expires: T + 24 * 3600_000 })] });
+  host.upstream.setModelsResponse("A", availableModelsRaw(["gemini-helium-high"]));
+  let hostCall = 0;
+  host.upstream.setGenerateHandler("A", () => {
+    hostCall += 1;
+    if (hostCall === 1) {
+      return jsonResponse({
+        response: {
+          candidates: [
+            {
+              content: {
+                parts: [
+                  { functionCall: { id: "call-1", name: "weather", args: { city: "Beijing" } }, thoughtSignature: "sig-host" },
+                ],
+              },
+              finishReason: "STOP",
+            },
+          ],
+        },
+      });
+    }
+    return jsonResponse({
+      response: { candidates: [{ content: { parts: [{ text: "done" }] }, finishReason: "STOP" }] },
+    });
+  });
   const first = await host.chat("A", {
     model: "gemini-helium-high",
     tools: [WEATHER_TOOL],
-    messages: [{ role: "user", content: "weather?" }],
+    messages: [{ role: "user", content: "session one" }],
   });
   expect(first.status).toBe(200);
   const beforeInvalid = host.upstream.generateCalls.length;
+
   let failed = false;
   let status = 200;
   try {
@@ -923,6 +1264,158 @@ test("P12 rejects orphan, duplicate and unsafe continuations and never borrows s
   }
   expect(failed || status >= 400).toBe(true);
   expect(host.upstream.generateCalls.length).toBe(beforeInvalid);
+
+  const crossSession = await rejectedOr4xx(() =>
+    host.chat("A", {
+      model: "gemini-helium-high",
+      tools: [WEATHER_TOOL],
+      messages: [
+        { role: "user", content: "session two" },
+        {
+          role: "assistant",
+          content: null,
+          tool_calls: [{ id: "call-1", type: "function", function: { name: "weather", arguments: '{"city":"Beijing"}' } }],
+        },
+        { role: "tool", tool_call_id: "call-1", content: '{"temp":20}' },
+      ],
+    }),
+  );
+  expect(crossSession).toBe(true);
+  expect(host.upstream.generateCalls.length).toBe(beforeInvalid);
+
+  const crossSessionInline = await rejectedOr4xx(() =>
+    host.chat("A", {
+      model: "gemini-helium-high",
+      tools: [WEATHER_TOOL],
+      messages: [
+        { role: "user", content: "session three" },
+        {
+          role: "assistant",
+          content: null,
+          tool_calls: [
+            {
+              id: "call-1",
+              type: "function",
+              function: { name: "weather", arguments: '{"city":"Beijing"}' },
+              extra_content: { google: { thought_signature: "sig-host" } },
+            },
+          ],
+        },
+        { role: "tool", tool_call_id: "call-1", content: '{"temp":20}' },
+      ],
+    }),
+  );
+  expect(crossSessionInline).toBe(true);
+  expect(host.upstream.generateCalls.length).toBe(beforeInvalid);
+
+  host.clock.set(T + 2 * 3600_000);
+  const expired = await rejectedOr4xx(() =>
+    host.chat("A", {
+      model: "gemini-helium-high",
+      tools: [WEATHER_TOOL],
+      messages: [
+        { role: "user", content: "session one" },
+        {
+          role: "assistant",
+          content: null,
+          tool_calls: [{ id: "call-1", type: "function", function: { name: "weather", arguments: '{"city":"Beijing"}' } }],
+        },
+        { role: "tool", tool_call_id: "call-1", content: '{"temp":20}' },
+      ],
+    }),
+  );
+  expect(expired).toBe(true);
+  expect(host.upstream.generateCalls.length).toBe(beforeInvalid);
+
+  const forgedHost = await createFakeHost({ accounts: [accountSeed("A", { expires: T + 24 * 3600_000 })] });
+  forgedHost.upstream.setModelsResponse("A", availableModelsRaw(["gemini-helium-high"]));
+  forgedHost.upstream.setGenerateHandler("A", () =>
+    jsonResponse({ response: { candidates: [{ content: { parts: [{ text: "should not run" }] }, finishReason: "STOP" }] } }),
+  );
+  const forged = await rejectedOr4xx(() =>
+    forgedHost.chat("A", {
+      model: "gemini-helium-high",
+      tools: [WEATHER_TOOL],
+      messages: [
+        { role: "user", content: "forged session" },
+        {
+          role: "assistant",
+          content: null,
+          tool_calls: [
+            {
+              id: "call-1",
+              type: "function",
+              function: { name: "weather", arguments: '{"city":"Beijing"}' },
+              extra_content: { google: { thought_signature: "forged-sig" } },
+            },
+          ],
+        },
+        { role: "tool", tool_call_id: "call-1", content: '{"temp":20}' },
+      ],
+    }),
+  );
+  expect(forged).toBe(true);
+  expect(forgedHost.upstream.generateCalls.length).toBe(0);
+
+  const failedStreamHost = await createFakeHost({ accounts: [accountSeed("A", { expires: T + 24 * 3600_000 })] });
+  failedStreamHost.upstream.setModelsResponse("A", availableModelsRaw(["gemini-helium-high"]));
+  let failedStreamCall = 0;
+  failedStreamHost.upstream.setGenerateHandler("A", () => {
+    failedStreamCall += 1;
+    if (failedStreamCall === 1) {
+      const stream = new ReadableStream<Uint8Array>({
+        start(controller) {
+          controller.enqueue(
+            new TextEncoder().encode(
+              sseFrame({
+                response: {
+                  candidates: [
+                    {
+                      content: {
+                        parts: [
+                          {
+                            functionCall: { id: "call-fail", name: "weather", args: { city: "Rome" } },
+                            thoughtSignature: "sig-failed",
+                          },
+                        ],
+                      },
+                    },
+                  ],
+                },
+              }),
+            ),
+          );
+          controller.error(new Error("stream broke"));
+        },
+      });
+      return new Response(stream, { status: 200, headers: { "content-type": "text/event-stream" } });
+    }
+    return jsonResponse({ response: { candidates: [{ content: { parts: [{ text: "late" }] }, finishReason: "STOP" }] } });
+  });
+  const failedStream = await failedStreamHost.chat("A", {
+    model: "gemini-helium-high",
+    stream: true,
+    tools: [WEATHER_TOOL],
+    messages: [{ role: "user", content: "failed stream session" }],
+  });
+  await failedStream.text().catch(() => undefined);
+  const afterFailedStream = await rejectedOr4xx(() =>
+    failedStreamHost.chat("A", {
+      model: "gemini-helium-high",
+      tools: [WEATHER_TOOL],
+      messages: [
+        { role: "user", content: "failed stream session" },
+        {
+          role: "assistant",
+          content: null,
+          tool_calls: [{ id: "call-fail", type: "function", function: { name: "weather", arguments: '{"city":"Rome"}' } }],
+        },
+        { role: "tool", tool_call_id: "call-fail", content: '{"temp":9}' },
+      ],
+    }),
+  );
+  expect(afterFailedStream).toBe(true);
+  expect(failedStreamHost.upstream.generateCalls.length).toBe(1);
 });
 
 test("P13 accepts OTHER only for Claude with complete tool calls and rejects OTHER without tools or for non-Claude", () => {
@@ -974,7 +1467,7 @@ test("P13 accepts OTHER only for Claude with complete tool calls and rejects OTH
 test("P14 rejects malformed requests, oversized message/tool lists, invalid roles, unknown blocks and unsupported params before sending", async () => {
   const base = { model: "gemini-helium-high", messages: [{ role: "user", content: "hi" }] };
   const expectBad = (fn: () => unknown) => {
-    const error = expectPluginFailure(fn, 400, /invalid_request|unsupported_content|unsupported/);
+    const error = expectPluginFailure(fn, 400, /invalid_request|unsupported_content|unsupported|invalid_tool/);
     expect(error.status).toBe(400);
   };
   expectBad(() => validateChatRequest(null as any));
@@ -1016,6 +1509,21 @@ test("P14 rejects malformed requests, oversized message/tool lists, invalid role
     { parallel_tool_calls: false },
     { protocol: "responses" },
     { top_k: 5 },
+    { min_p: 0.1 },
+    { top_a: 0.1 },
+    { repetition_penalty: 1.1 },
+    { top_p: 2 },
+    { top_p: -0.1 },
+    { temperature: 3 },
+    { temperature: -1 },
+    { max_tokens: 0.2 },
+    { max_tokens: 0 },
+    { max_tokens: -1 },
+    { max_completion_tokens: 0 },
+    { max_tokens: 1 << 21 },
+    { stop: ["a", "b", "c", "d", "e", "f"] },
+    { stop: "" },
+    { stop: "x".repeat(257) },
   ]) {
     expectBad(() =>
       buildGenerateRequest({
@@ -1026,6 +1534,38 @@ test("P14 rejects malformed requests, oversized message/tool lists, invalid role
       }),
     );
   }
+  for (const parameters of [
+    "not-an-object",
+    { type: "array", items: { type: "string" } },
+    { type: "object", properties: "bad" },
+    { type: "object", properties: { city: { type: 123 } } },
+    { type: "object", properties: {}, required: "city" },
+    { type: "object", properties: {}, additionalProperties: "yes" },
+    { type: "object", properties: {}, enum: "not-array" },
+  ]) {
+    expectBad(() =>
+      buildGenerateRequest({
+        request: {
+          ...base,
+          tools: [{ ...WEATHER_TOOL, function: { ...WEATHER_TOOL.function, parameters } }],
+          tool_choice: "auto",
+        },
+        upstreamModel: "gemini-helium-high",
+        project: "project-A",
+        stream: false,
+      }),
+    );
+  }
+  const valid = buildGenerateRequest({
+    request: { ...base, top_p: 1, temperature: 2, max_tokens: 1 },
+    upstreamModel: "gemini-helium-high",
+    project: "project-A",
+    stream: false,
+  });
+  const validConfig = (valid.envelope.request as any).generationConfig;
+  expect(validConfig.topP).toBe(1);
+  expect(validConfig.temperature).toBe(2);
+  expect(validConfig.maxOutputTokens).toBe(1);
 
   const host = await createFakeHost();
   host.upstream.setModelsResponse("A", availableModelsRaw(["gemini-helium-high"]));
@@ -1048,6 +1588,17 @@ test("P15 treats local paths and remote URLs in tool results as plain text witho
   writeFileSync(localFile, fileSentinel, "utf8");
   try {
     const resultText = `please inspect ${localFile} and https://evil.example/image.png?x=1`;
+    const store = new SignatureStore([
+      {
+        accountKey: "A",
+        model: "gemini-helium-high",
+        id: "call-1",
+        name: "weather",
+        args: { city: "Beijing" },
+        signature: "sig-p15",
+        expiresAt: T + 3600_000,
+      },
+    ]);
     const built = buildGenerateRequest({
       request: {
         model: "gemini-helium-high",
@@ -1062,7 +1613,6 @@ test("P15 treats local paths and remote URLs in tool results as plain text witho
                 id: "call-1",
                 type: "function",
                 function: { name: "weather", arguments: '{"city":"Beijing"}' },
-                extra_content: { google: { thought_signature: "sig-1" } },
               },
             ],
           },
@@ -1072,15 +1622,53 @@ test("P15 treats local paths and remote URLs in tool results as plain text witho
       upstreamModel: "gemini-helium-high",
       project: "project-A",
       stream: false,
+      accountKey: "A",
+      signatures: store,
+      now: T,
     });
-    const serialized = JSON.stringify(built.envelope);
-    expect(serialized).toContain(localFile);
-    expect(serialized).toContain("https://evil.example/image.png?x=1");
-    expect(serialized).not.toContain(fileSentinel);
+    const responseStrings = functionResponseStrings(built.envelope);
+    expect(responseStrings).toContain(resultText);
+    expect(responseStrings.join("\n")).toContain(localFile);
+    expect(responseStrings.join("\n")).toContain("https://evil.example/image.png?x=1");
+    expect(responseStrings.join("\n")).not.toContain(fileSentinel);
 
-    const host = await createFakeHost();
+    const host = await createFakeHost({ accounts: [accountSeed("A", { expires: T + 24 * 3600_000 })] });
     host.upstream.setModelsResponse("A", availableModelsRaw(["gemini-helium-high"]));
-    const response = await host.chat("A", {
+    let callIndex = 0;
+    host.upstream.setGenerateHandler("A", () => {
+      callIndex += 1;
+      if (callIndex === 1) {
+        return jsonResponse({
+          response: {
+            candidates: [
+              {
+                content: {
+                  parts: [
+                    {
+                      functionCall: { id: "call-1", name: "weather", args: { city: "Beijing" } },
+                      thoughtSignature: "sig-p15-host",
+                    },
+                  ],
+                },
+                finishReason: "STOP",
+              },
+            ],
+          },
+        });
+      }
+      return jsonResponse({
+        response: { candidates: [{ content: { parts: [{ text: "checked" }] }, finishReason: "STOP" }] },
+      });
+    });
+    const first = await host.chat("A", {
+      model: "gemini-helium-high",
+      tools: [WEATHER_TOOL],
+      messages: [{ role: "user", content: "check resources" }],
+    });
+    expect(first.status).toBe(200);
+    const firstBody = (await first.json()) as any;
+    expect(firstBody.choices[0].finish_reason).toBe("tool_calls");
+    const second = await host.chat("A", {
       model: "gemini-helium-high",
       tools: [WEATHER_TOOL],
       messages: [
@@ -1093,18 +1681,20 @@ test("P15 treats local paths and remote URLs in tool results as plain text witho
               id: "call-1",
               type: "function",
               function: { name: "weather", arguments: '{"city":"Beijing"}' },
-              extra_content: { google: { thought_signature: "sig-1" } },
             },
           ],
         },
         { role: "tool", tool_call_id: "call-1", content: resultText },
       ],
     });
-    expect(response.status).toBe(200);
+    expect(second.status).toBe(200);
     expect(host.upstream.externalCalls).toEqual([]);
-    const call = host.upstream.generateCalls.at(-1);
-    expect(JSON.stringify(call?.envelope)).toContain(resultText);
-    expect(JSON.stringify(call?.envelope)).not.toContain(fileSentinel);
+    expect(host.upstream.generateCalls.length).toBe(2);
+    const call = host.upstream.generateCalls[1];
+    const hostResponseStrings = functionResponseStrings(call.envelope as Record<string, unknown>);
+    expect(hostResponseStrings).toContain(resultText);
+    expect(hostResponseStrings.join("\n")).toContain(localFile);
+    expect(hostResponseStrings.join("\n")).not.toContain(fileSentinel);
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }

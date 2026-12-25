@@ -5,8 +5,10 @@ import { buildGenerateRequest } from "../src/inference/request";
 import { isPluginError } from "../src/errors";
 import type { PluginError } from "../src/errors";
 import { createFakeHost } from "./helpers/fake_host";
-import { accountCatalog, availableModelsRaw, errorJson, jsonResponse } from "./helpers/fixtures";
+import { accountCatalog, accountSeed, availableModelsRaw, errorJson, jsonResponse } from "./helpers/fixtures";
 import { T } from "./helpers/clock";
+import { withTimeout } from "./helpers/async";
+import { makeRequest, wireHostScheduler } from "./helpers/scheduler_host";
 
 function expectPluginFailure(fn: () => unknown, code?: string): PluginError {
   try {
@@ -39,14 +41,18 @@ test("M01 refreshes catalogs per account/project and isolates callable models wh
   const calls: string[] = [];
   const fetchA = async () => {
     calls.push("A");
-    return availableModelsRaw(["gemini-helium-high", "shared-model"], {
-      displayNames: { "gemini-helium-high": "Helium High", "shared-model": "Shared" },
+    return availableModelsRaw(["gemini-helium-high", "gemini-helium-medium", "gemini-common-high"], {
+      displayNames: {
+        "gemini-helium-high": "Helium High",
+        "gemini-helium-medium": "Helium Medium",
+        "gemini-common-high": "Common High",
+      },
     });
   };
   const fetchB = async () => {
     calls.push("B");
-    return availableModelsRaw(["gemini-4-helium-high", "shared-model"], {
-      displayNames: { "gemini-4-helium-high": "Helium 4 High", "shared-model": "Shared" },
+    return availableModelsRaw(["gemini-4-helium-high", "gemini-common-high"], {
+      displayNames: { "gemini-4-helium-high": "Helium 4 High", "gemini-common-high": "Common High" },
     });
   };
   const catA = await store.refresh({ id: "A", project: "project-A", authVersion: "v1" }, fetchA);
@@ -62,12 +68,56 @@ test("M01 refreshes catalogs per account/project and isolates callable models wh
   const pubA = store.publishForAccount("A", "v1");
   const pubB = store.publishForAccount("B", "v1");
   expect(Object.keys(pubA)).toContain("gemini-helium-high");
-  expect(Object.keys(pubA)).toContain("shared-model");
+  expect(Object.keys(pubA)).toContain("gemini-helium-medium");
+  expect(Object.keys(pubA)).toContain("gemini-common-high");
   expect(Object.keys(pubA)).not.toContain("gemini-4-helium-high");
   expect(Object.keys(pubB)).toContain("gemini-4-helium-high");
-  expect(Object.keys(pubB)).toContain("shared-model");
-  expect(Object.keys(pubB)).not.toContain("gemini-helium-high");
-  expectPluginFailure(() => resolveModelForAccount(store.get("B", "v1")!, { model: "gemini-helium-high" }), "model_unavailable");
+  expect(Object.keys(pubB)).toContain("gemini-common-high");
+  expect(Object.keys(pubB)).not.toContain("gemini-helium-medium");
+  expectPluginFailure(() => resolveModelForAccount(store.get("B", "v1")!, { model: "gemini-helium-medium" }), "model_unavailable");
+  expect(resolveModelForAccount(store.get("B", "v1")!, { model: "gemini-helium-high" }).upstreamModel).toBe("gemini-4-helium-high");
+  expect(resolveModelForAccount(store.get("A", "v1")!, { model: "gemini-common-high" }).upstreamModel).toBe("gemini-common-high");
+  expect(resolveModelForAccount(store.get("B", "v1")!, { model: "gemini-common-high" }).upstreamModel).toBe("gemini-common-high");
+
+  const host = await createFakeHost();
+  host.upstream.setModelsResponse(
+    "A",
+    availableModelsRaw(["gemini-helium-high", "gemini-helium-medium", "gemini-common-high"], {
+      displayNames: { "gemini-common-high": "Common High" },
+    }),
+  );
+  host.upstream.setModelsResponse(
+    "B",
+    availableModelsRaw(["gemini-4-helium-high", "gemini-common-high"], {
+      displayNames: { "gemini-common-high": "Common High" },
+    }),
+  );
+  const modelsA = await host.models("A");
+  const modelsB = await host.models("B");
+  expect(Object.keys(modelsA)).toContain("gemini-helium-medium");
+  expect(Object.keys(modelsA)).toContain("gemini-common-high");
+  expect(Object.keys(modelsA)).not.toContain("gemini-4-helium-high");
+  expect(Object.keys(modelsB)).toContain("gemini-4-helium-high");
+  expect(Object.keys(modelsB)).toContain("gemini-common-high");
+  expect(Object.keys(modelsB)).not.toContain("gemini-helium-medium");
+  expect(modelsA["gemini-common-high"].name).toBe(modelsB["gemini-common-high"].name);
+  const callsBeforeRefresh = host.upstream.modelsCalls.length;
+  await host.models("A", { refresh: true });
+  const refreshCalls = host.upstream.modelsCalls.slice(callsBeforeRefresh);
+  expect(refreshCalls.length).toBe(1);
+  expect(refreshCalls[0].accountId).toBe("A");
+  expect(refreshCalls[0].project).toBe("project-A");
+  const generateBefore = host.upstream.generateCalls.length;
+  let failed = false;
+  let status = 200;
+  try {
+    const response = await host.chat("B", { model: "gemini-helium-medium", messages: [{ role: "user", content: "hi" }] });
+    status = response.status;
+  } catch {
+    failed = true;
+  }
+  expect(failed || status >= 400).toBe(true);
+  expect(host.upstream.generateCalls.length).toBe(generateBefore);
 });
 
 test("M02 publishes only supported selected chat models once, using ID for missing names without guessing capabilities", () => {
@@ -83,6 +133,7 @@ test("M02 publishes only supported selected chat models once, using ID for missi
       "chat_completion": { displayName: "Completion" },
       "tab_complete": { displayName: "Tab" },
       "unknown-family": { displayName: "Unknown" },
+      "alien-chat": { displayName: "Alien Chat" },
       "claude-sonnet-4": { displayName: "Claude" },
     },
     agentModelSorts: [
@@ -101,6 +152,7 @@ test("M02 publishes only supported selected chat models once, using ID for missi
               "chat_completion",
               "tab_complete",
               "unknown-family",
+              "alien-chat",
             ],
           },
         ],
@@ -145,6 +197,8 @@ test("M03 distinguishes selector publication from exact routable historical Gemi
     ["claude-sonnet-selected", "gemini-2.5-pro", "gemini-helium-high", "gpt-oss-120b-selected"].sort(),
   );
   expect(resolveModelForAccount(catalog, { model: "gemini-2.5-pro" }).upstreamModel).toBe("gemini-2.5-pro");
+  expectPluginFailure(() => resolveModelForAccount(catalog, { model: "gemini-2.5" }), "model_unavailable");
+  expectPluginFailure(() => resolveModelForAccount(catalog, { model: "gemini-2.5-pro-high" }), "model_unavailable");
   expectPluginFailure(() => resolveModelForAccount(catalog, { model: "claude-sonnet-old" }), "model_unavailable");
   expectPluginFailure(() => resolveModelForAccount(catalog, { model: "gpt-oss-120b-old" }), "model_unavailable");
   expectPluginFailure(() => resolveModelForAccount(catalog, { model: "claude-new-model" }), "model_unavailable");
@@ -254,6 +308,45 @@ test("M05 keeps the same-identity catalog stale on timeout and clears it on a va
   expect(empty.published).toEqual([]);
   expect(empty.routable).toEqual({});
   expect(Object.keys(store.publishForAccount("A", "v1"))).toEqual([]);
+
+  const timeoutHost = await createFakeHost({ settings: { catalogTimeoutMs: 40 } });
+  timeoutHost.upstream.setModelsHandler("A", () => {
+    const stream = new ReadableStream<Uint8Array>({
+      start() {
+        // headers arrive, body never completes
+      },
+    });
+    return new Response(stream, { status: 200, headers: { "content-type": "application/json" } });
+  });
+  let timedOut = false;
+  const timeoutStarted = Date.now();
+  try {
+    await withTimeout(timeoutHost.models("A"), 800, "catalog body timeout");
+  } catch {
+    timedOut = true;
+  }
+  expect(timedOut).toBe(true);
+  expect(Date.now() - timeoutStarted).toBeLessThan(500);
+  expect(timeoutHost.upstream.modelsCalls.length).toBe(1);
+  expect(timeoutHost.upstream.modelsCalls[0].signal?.aborted).toBe(true);
+  timeoutHost.upstream.setModelsHandler("A", undefined);
+  timeoutHost.upstream.setModelsResponse("A", availableModelsRaw(["gemini-helium-high"]));
+  const recovered = await withTimeout(timeoutHost.models("A"), 1000, "catalog recovery");
+  expect(Object.keys(recovered)).toContain("gemini-helium-high");
+
+  const redirectHost = await createFakeHost();
+  redirectHost.upstream.setModelsError("A", { status: 307, headers: { location: "https://evil.example/models" } });
+  let redirectFailed = false;
+  try {
+    const result = await redirectHost.models("A");
+    if (Object.keys(result).length === 0) redirectFailed = true;
+  } catch {
+    redirectFailed = true;
+  }
+  expect(redirectFailed).toBe(true);
+  expect(redirectHost.upstream.externalCalls).toEqual([]);
+  expect(redirectHost.upstream.modelsCalls.length).toBe(1);
+  expect((redirectHost.upstream.modelsCalls[0].redirect) === "manual" || (redirectHost.upstream.modelsCalls[0].redirect) === "error").toBe(true);
 });
 
 test("M06 exact Helium spelling wins when both spellings exist on one account", () => {
@@ -300,6 +393,9 @@ test("M08 never strips digits globally or fuzzy matches aliases or display names
   const helium = accountCatalog("A", "project-A", ["gemini-helium-high"]);
   expectPluginFailure(() => resolveModelForAccount(helium, { model: "gemini-44-helium-high" }), "model_unavailable");
   expectPluginFailure(() => resolveModelForAccount(helium, { model: "Gemini 4 Helium (High)" }), "model_unavailable");
+  for (const prototypeKey of ["constructor", "toString", "__proto__", "hasOwnProperty"]) {
+    expectPluginFailure(() => resolveModelForAccount(helium, { model: prototypeKey }), "model_unavailable");
+  }
 
   const host = await createFakeHost();
   host.upstream.setModelsResponse("A", availableModelsRaw(["gemini-carbon-high"], { displayNames: { "gemini-carbon-high": "Gemini 4 Carbon High" } }));
@@ -412,25 +508,40 @@ test("M15 re-resolves project, model ID, credentials and body per account after 
     errorJson(429, { error: { message: "You have exhausted your capacity on this model. Your quota will reset after 2m." } }, { "retry-after": "120" }),
   );
   host.upstream.setGenerateHandler("B", () => jsonResponse({ response: { candidates: [{ content: { parts: [{ text: "from B" }] }, finishReason: "STOP" }] } }));
-  const request = { model: "gemini-4-helium-high", messages: [{ role: "user", content: "same request" }] };
-  const first = await host.chat("A", request);
-  expect(first.status).toBe(429);
-  const callA = host.upstream.generateCalls[0];
+  const wired = await wireHostScheduler(host, { accountIds: ["A", "B"] });
+  const result = await wired.scheduler.run({
+    request: makeRequest("gemini-4-helium-high"),
+    accounts: wired.accounts,
+    config: { mode: "queue" },
+  });
+  expect(result.ok).toBe(true);
+  expect(result.attempts.map((attempt) => attempt.accountId)).toEqual(["A", "B"]);
+  expect(host.upstream.generateCalls.length).toBe(2);
+  const [callA, callB] = host.upstream.generateCalls;
   expect(callA.accountId).toBe("A");
   expect(callA.model).toBe("gemini-helium-high");
   expect(callA.project).toBe("project-A");
-
-  const second = await host.chat("B", request);
-  expect(second.status).toBe(200);
-  const callB = host.upstream.generateCalls[1];
   expect(callB.accountId).toBe("B");
   expect(callB.model).toBe("gemini-4-helium-high");
   expect(callB.project).toBe("project-B");
   expect(callB.accessToken).toBe(accountSeedToken("B"));
   expect(callB.bodyText).not.toBe(callA.bodyText);
   expect(JSON.stringify(callB.envelope)).not.toContain("project-A");
-  expect(JSON.stringify(callB.envelope)).not.toContain("gemini-helium-high\"");
+  expect(JSON.stringify(callB.envelope)).not.toContain('"gemini-helium-high"');
   expect(JSON.stringify(callB.envelope)).not.toContain("sentinel-signature-A");
+  expect(wired.cooldowns.get("A", "gemini-helium-high")?.until).toBe(T + 120_000);
+
+  const aliasHost = await createFakeHost({ accounts: [accountSeed("B")] });
+  aliasHost.upstream.setModelsResponse("B", availableModelsRaw(["gemini-4-helium-high"]));
+  aliasHost.upstream.setGenerateHandler("B", () => jsonResponse({ response: { candidates: [{ content: { parts: [{ text: "alias ok" }] }, finishReason: "STOP" }] } }));
+  const aliasWired = await wireHostScheduler(aliasHost, { accountIds: ["B"] });
+  const aliasResult = await aliasWired.scheduler.run({
+    request: makeRequest("gemini-helium-high"),
+    accounts: aliasWired.accounts,
+    config: { mode: "queue" },
+  });
+  expect(aliasResult.ok).toBe(true);
+  expect(aliasHost.upstream.generateCalls.at(-1)?.model).toBe("gemini-4-helium-high");
 });
 
 function accountSeedToken(id: string): string {

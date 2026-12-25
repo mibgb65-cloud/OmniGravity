@@ -20,9 +20,19 @@ import type {
   RoutingConfig,
 } from "../src/types";
 import { createFakeHost } from "./helpers/fake_host";
-import { accountCatalog, jsonResponse, quotaSnapshot } from "./helpers/fixtures";
+import type { FakeHostOptions } from "./helpers/fake_host";
+import {
+  accountCatalog,
+  accountSeed,
+  availableModelsRaw,
+  errorJson,
+  jsonResponse,
+  quotaSnapshot,
+  quotaSummaryRaw,
+} from "./helpers/fixtures";
 import { deferred, waitUntil } from "./helpers/async";
 import { T } from "./helpers/clock";
+import { makeRequest, wireHostScheduler } from "./helpers/scheduler_host";
 
 const MINUTE = 60_000;
 const HOUR = 60 * MINUTE;
@@ -306,7 +316,10 @@ test("R04 fixed account skips reordering and predictive prescreening, tries lega
   expect(error.status).toBe(429);
   expect(error.category).toBe("rate_limit");
 
-  for (const blocked of [candidate("A", { enabled: false }), candidate("A", { authorized: false })]) {
+  for (const [blocked, expectedCode] of [
+    [candidate("A", { enabled: false }), "fixed_account_disabled"],
+    [candidate("A", { authorized: false }), "fixed_account_unauthorized"],
+  ] as const) {
     const blockedAttempts: string[] = [];
     const blockedScheduler = makeScheduler({
       accounts: ["A", "B"],
@@ -321,7 +334,7 @@ test("R04 fixed account skips reordering and predictive prescreening, tries lega
       config: { mode: "queue", fixedAccount: "A" },
     });
     expect(blockedResult.ok).toBe(false);
-    expect(errorOf(blockedResult).code).toBe("fixed_account_unavailable");
+    expect(errorOf(blockedResult).code).toBe(expectedCode);
     expect(blockedAttempts).toEqual([]);
   }
 });
@@ -335,9 +348,9 @@ test("R05 fixed account reports missing, disabled, unauthorized or missing-model
     modelsB?: string[];
     expectedCode: string;
   }> = [
-    { name: "missing", accounts: [candidate("A"), candidate("B")], fixed: "Z", expectedCode: "fixed_account_unavailable" },
-    { name: "disabled", accounts: [candidate("A", { enabled: false }), candidate("B")], fixed: "A", expectedCode: "fixed_account_unavailable" },
-    { name: "unauthorized", accounts: [candidate("A", { authorized: false }), candidate("B")], fixed: "A", expectedCode: "fixed_account_unavailable" },
+    { name: "missing", accounts: [candidate("A"), candidate("B")], fixed: "Z", expectedCode: "fixed_account_missing" },
+    { name: "disabled", accounts: [candidate("A", { enabled: false }), candidate("B")], fixed: "A", expectedCode: "fixed_account_disabled" },
+    { name: "unauthorized", accounts: [candidate("A", { authorized: false }), candidate("B")], fixed: "A", expectedCode: "fixed_account_unauthorized" },
     { name: "model-missing", accounts: [candidate("A"), candidate("B")], fixed: "A", modelsA: ["gemini-helium-medium"], modelsB: ["gemini-helium-high"], expectedCode: "model_unavailable" },
   ];
   for (const item of cases) {
@@ -399,6 +412,75 @@ test("R06 deduplicates identity, excludes other pools and stops on configuration
   expect(changed.ok).toBe(false);
   expect(errorOf(changed).code).toBe("route_configuration_changed");
   expect(mutatedAttempts).toEqual(["A"]);
+
+  const projectMismatchAttempts: string[] = [];
+  const projectMismatchScheduler = makeScheduler({
+    accounts: ["A"],
+    generate: async (ctx) => {
+      projectMismatchAttempts.push(ctx.account.id);
+      return success();
+    },
+  });
+  const projectMismatch = await projectMismatchScheduler.run({
+    request: REQUEST,
+    accounts: [candidate("A", { project: "project-other" })],
+    config: { mode: "queue" },
+  });
+  expect(projectMismatch.ok).toBe(false);
+  expect(projectMismatchAttempts).toEqual([]);
+  expect(["route_configuration_changed", "model_unavailable", "configuration_unavailable"]).toContain(
+    errorOf(projectMismatch).code,
+  );
+
+  const accountMutations: Array<[string, (account: CandidateAccount) => void]> = [
+    ["project", (account) => { account.project = "project-changed"; }],
+    ["credentialRef", (account) => { account.credentialRef = "cred-changed"; }],
+    ["plan", (account) => { account.plan = "Pro"; }],
+    ["enabled", (account) => { account.enabled = false; }],
+    ["authorized", (account) => { account.authorized = false; }],
+  ];
+  for (const [name, mutate] of accountMutations) {
+    const mutationAccounts = [candidate("A"), candidate("B")];
+    const mutationAttempts: string[] = [];
+    const mutationScheduler = makeScheduler({
+      accounts: ["A", "B"],
+      generate: async (ctx) => {
+        mutationAttempts.push(ctx.account.id);
+        mutate(mutationAccounts[0]);
+        return subscriptionRateLimit("60");
+      },
+    });
+    const mutationResult = await mutationScheduler.run({
+      request: REQUEST,
+      accounts: mutationAccounts,
+      config: { mode: "queue" },
+    });
+    expect(mutationResult.ok).toBe(false);
+    expect(errorOf(mutationResult).code).toBe("route_configuration_changed");
+    expect(mutationAttempts).toEqual(["A"]);
+    expect(name.length).toBeGreaterThan(0);
+  }
+
+  {
+    const configAttempts: string[] = [];
+    const config = { mode: "queue" as const, preferredTier: "ultra-20x" };
+    const configScheduler = makeScheduler({
+      accounts: ["A", "B"],
+      generate: async (ctx) => {
+        configAttempts.push(ctx.account.id);
+        config.preferredTier = "pro";
+        return subscriptionRateLimit("60");
+      },
+    });
+    const configResult = await configScheduler.run({
+      request: REQUEST,
+      accounts: [candidate("A", { plan: "Ultra 20x" }), candidate("B", { plan: "Pro" })],
+      config,
+    });
+    expect(configResult.ok).toBe(false);
+    expect(errorOf(configResult).code).toBe("route_configuration_changed");
+    expect(configAttempts).toEqual(["A"]);
+  }
 });
 
 test("R07 returns 429 account_pool_cooling with the minimum Retry-After and does not disguise missing account or model", async () => {
@@ -429,13 +511,53 @@ test("R07 returns 429 account_pool_cooling with the minimum Retry-After and does
   expect(generateCalls).toBe(0);
 
   const missingModel = await scheduler.run({
-    request: { model: "gemini-4-helium-high", messages: [{ role: "user", content: "hi" }] },
+    request: { model: "gemini-carbon-high", messages: [{ role: "user", content: "hi" }] },
     accounts: [candidate("A")],
     config: { mode: "queue" },
   });
   expect(missingModel.ok).toBe(false);
-  expect(errorOf(missingModel).code).not.toBe("account_pool_cooling");
+  expect(errorOf(missingModel).code).toBe("model_unavailable");
   expect(generateCalls).toBe(0);
+
+  {
+    const aliasHost = await createFakeHost();
+    aliasHost.upstream.setGenerateHandler("B", () =>
+      jsonResponse({ response: { candidates: [{ content: { parts: [{ text: "ok" }] }, finishReason: "STOP" }] } }),
+    );
+    const aliasCooldowns = new CooldownStore([
+      { accountId: "A", authVersion: "v1", model: "gemini-helium-high", until: T + MINUTE, code: "rate_limited" },
+    ]);
+    const wired = await wireHostScheduler(aliasHost, { accountIds: ["A", "B"], cooldowns: aliasCooldowns });
+    const aliasResult = await wired.scheduler.run({
+      request: makeRequest("gemini-4-helium-high"),
+      accounts: wired.accounts,
+      config: { mode: "queue" },
+    });
+    expect(aliasResult.ok).toBe(true);
+    expect(aliasResult.attempts.map((attempt) => attempt.accountId)).toEqual(["B"]);
+    expect(aliasHost.upstream.generateCalls.map((call) => call.accountId)).toEqual(["B"]);
+  }
+
+  {
+    const aliasHost = await createFakeHost();
+    aliasHost.upstream.setModelsResponse("A", availableModelsRaw(["gemini-4-helium-high"]));
+    aliasHost.upstream.setModelsResponse("B", availableModelsRaw(["gemini-4-helium-high"]));
+    aliasHost.upstream.setGenerateHandler("B", () =>
+      jsonResponse({ response: { candidates: [{ content: { parts: [{ text: "ok" }] }, finishReason: "STOP" }] } }),
+    );
+    const aliasCooldowns = new CooldownStore([
+      { accountId: "A", authVersion: "v1", model: "gemini-4-helium-high", until: T + MINUTE, code: "rate_limited" },
+    ]);
+    const wired = await wireHostScheduler(aliasHost, { accountIds: ["A", "B"], cooldowns: aliasCooldowns });
+    const aliasResult = await wired.scheduler.run({
+      request: makeRequest("gemini-helium-high"),
+      accounts: wired.accounts,
+      config: { mode: "queue" },
+    });
+    expect(aliasResult.ok).toBe(true);
+    expect(aliasResult.attempts.map((attempt) => attempt.accountId)).toEqual(["B"]);
+    expect(aliasHost.upstream.generateCalls.map((call) => call.accountId)).toEqual(["B"]);
+  }
 });
 
 test("R08 tries A then B once on explicit subscription rate limit, cools A for 120s and triggers one merged quota refresh", async () => {
@@ -466,6 +588,89 @@ test("R08 tries A then B once on explicit subscription rate limit, cools A for 1
   expect(cooldown?.authVersion).toBe("v1");
   expect(cooldowns.get("A", "gemini-other-model")).toBeUndefined();
   expect(cooldowns.get("B", "gemini-helium-high")).toBeUndefined();
+
+  {
+    let refreshCount = 0;
+    let aCalls = 0;
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const mergedScheduler = makeScheduler({
+      accounts: ["A", "B"],
+      generate: async (ctx) => {
+        if (ctx.account.id === "A") {
+          aCalls += 1;
+          if (aCalls === 2) release();
+          await gate;
+          return subscriptionRateLimit("120");
+        }
+        return success();
+      },
+      refreshQuota: async () => {
+        refreshCount += 1;
+      },
+    });
+    const [first, second] = await Promise.all([
+      mergedScheduler.run({ request: REQUEST, accounts: [candidate("A"), candidate("B")], config: { mode: "queue" } }),
+      mergedScheduler.run({ request: REQUEST, accounts: [candidate("A"), candidate("B")], config: { mode: "queue" } }),
+    ]);
+    expect(first.ok).toBe(true);
+    expect(second.ok).toBe(true);
+    expect(refreshCount).toBe(1);
+  }
+
+  {
+    const host = await createFakeHost();
+    host.upstream.setModelsResponse("A", availableModelsRaw(["gemini-helium-high"]));
+    host.upstream.setModelsResponse("B", availableModelsRaw(["gemini-helium-high"]));
+    host.upstream.setQuotaResponse("A", quotaSummaryRaw());
+    host.upstream.setGenerateHandler("A", () =>
+      errorJson(
+        429,
+        { error: { message: "You have exhausted your capacity on this model. Your quota will reset after 2m." } },
+        { "retry-after": "120" },
+      ),
+    );
+    host.upstream.setGenerateHandler("B", () =>
+      jsonResponse({ response: { candidates: [{ content: { parts: [{ text: "from B" }] }, finishReason: "STOP" }] } }),
+    );
+    let quotaRefreshes = 0;
+    const wired = await wireHostScheduler(host, {
+      accountIds: ["A", "B"],
+      refreshQuota: async (account) => {
+        quotaRefreshes += 1;
+        await host.usage(account.id, { asked: true });
+      },
+    });
+    const integrated = await wired.scheduler.run({
+      request: makeRequest("gemini-helium-high"),
+      accounts: wired.accounts,
+      config: { mode: "queue" },
+    });
+    expect(integrated.ok).toBe(true);
+    expect(integrated.attempts.map((attempt) => attempt.accountId)).toEqual(["A", "B"]);
+    expect(quotaRefreshes).toBe(1);
+    expect(host.upstream.quotaCalls.length).toBe(1);
+    expect(host.upstream.generateCalls.map((call) => call.accountId)).toEqual(["A", "B"]);
+    expect(wired.cooldowns.get("A", "gemini-helium-high")?.until).toBe(T + 120_000);
+
+    const directHost = await createFakeHost();
+    directHost.upstream.setModelsResponse("A", availableModelsRaw(["gemini-helium-high"]));
+    directHost.upstream.setGenerateHandler("A", () =>
+      errorJson(
+        429,
+        { error: { message: "You have exhausted your capacity on this model. Your quota will reset after 2m." } },
+        { "retry-after": "120" },
+      ),
+    );
+    const direct = await directHost.chat("A", makeRequest("gemini-helium-high"));
+    expect(direct.status).toBe(429);
+    expect(direct.headers.get("retry-after")).toBe("120");
+    const directBody = (await direct.json()) as { error?: { code?: string } };
+    expect(directBody.error?.code).toBe("account_rate_limited");
+    expect(directHost.upstream.generateCalls.length).toBe(1);
+  }
 });
 
 test("R09 resolves Retry-After seconds/date, reliable reset and 60s fallback with 24h/8d caps", async () => {
@@ -493,6 +698,24 @@ test("R09 resolves Retry-After seconds/date, reliable reset and 60s fallback wit
   });
   await scheduler2.run({ request: REQUEST, accounts: [candidate("A")], config: { mode: "queue" } });
   expect(cooldowns2.get("A", "gemini-helium-high")?.until).toBe(T + 60_000);
+
+  for (const retryAfter of ["90", new Date(T + 90_000).toUTCString()]) {
+    const host = await createFakeHost();
+    host.upstream.setModelsResponse("A", availableModelsRaw(["gemini-helium-high"]));
+    host.upstream.setGenerateHandler("A", () =>
+      errorJson(
+        429,
+        { error: { message: "You have exhausted your capacity on this model. Your quota will reset after 90s." } },
+        { "retry-after": retryAfter },
+      ),
+    );
+    const response = await host.chat("A", makeRequest("gemini-helium-high"));
+    expect(response.status).toBe(429);
+    expect(response.headers.get("retry-after")).toBe("90");
+    const body = (await response.json()) as { error?: { code?: string } };
+    expect(body.error?.code).toBe("account_rate_limited");
+    expect(host.upstream.generateCalls.length).toBe(1);
+  }
 });
 
 test("R10 returns the last real sanitized 429 instead of pool cooling when every attempted account is rejected", async () => {
@@ -523,6 +746,23 @@ test("R10 returns the last real sanitized 429 instead of pool cooling when every
   expect(multiError.code).not.toBe("account_pool_cooling");
   expect(multiError.retryAfter).toBe(33);
   expect(multiError.message).not.toContain("private-upstream-body");
+
+  const host = await createFakeHost();
+  host.upstream.setModelsResponse("A", availableModelsRaw(["gemini-helium-high"]));
+  host.upstream.setGenerateHandler("A", () =>
+    errorJson(
+      429,
+      { error: { message: "You have exhausted your capacity on this model. Your quota will reset after 77s." } },
+      { "retry-after": "77" },
+    ),
+  );
+  const response = await host.chat("A", makeRequest("gemini-helium-high"));
+  expect(response.status).toBe(429);
+  expect(response.headers.get("retry-after")).toBe("77");
+  const body = (await response.json()) as { error?: { code?: string } };
+  expect(body.error?.code).toBe("account_rate_limited");
+  expect(body.error?.code).not.toBe("account_pool_cooling");
+  expect(host.upstream.generateCalls.length).toBe(1);
 });
 
 test("R11 caps sequential rate-limit failover at three generations, honors disabled switching and avoids host/plugin multiplication", async () => {
@@ -566,6 +806,32 @@ test("R11 caps sequential rate-limit failover at three generations, honors disab
   const response = await host.chat("A", REQUEST);
   expect(response.status).toBe(429);
   expect(host.upstream.generateCalls.length).toBe(1);
+
+  for (const autoSwitch of [true, false]) {
+    const integrationHost = await createFakeHost({
+      accounts: [accountSeed("A"), accountSeed("B"), accountSeed("C"), accountSeed("D")],
+    });
+    for (const id of ["A", "B", "C", "D"]) {
+      integrationHost.upstream.setModelsResponse(id, availableModelsRaw(["gemini-helium-high"]));
+      integrationHost.upstream.setGenerateHandler(id, () =>
+        errorJson(
+          429,
+          { error: { message: "You have exhausted your capacity on this model. Your quota will reset after 1m." } },
+          { "retry-after": "60" },
+        ),
+      );
+    }
+    const wired = await wireHostScheduler(integrationHost, { accountIds: ["A", "B", "C", "D"] });
+    const result = await wired.scheduler.run({
+      request: makeRequest("gemini-helium-high"),
+      accounts: wired.accounts,
+      config: { mode: "queue", autoSwitch },
+    });
+    expect(result.ok).toBe(false);
+    const expected = autoSwitch ? ["A", "B", "C"] : ["A"];
+    expect(result.attempts.map((attempt) => attempt.accountId)).toEqual(expected);
+    expect(integrationHost.upstream.generateCalls.map((call) => call.accountId)).toEqual(expected);
+  }
 });
 
 test("R12 classifies 400/401/403/404/policy/unknown 429/shared limit/5xx/transport failures without switching or faking exhaustion", async () => {
@@ -580,7 +846,7 @@ test("R12 classifies 400/401/403/404/policy/unknown 429/shared limit/5xx/transpo
     { name: "403", outcome: { kind: "error", status: 403 }, category: "permission", code: "permission_denied" },
     { name: "404", outcome: { kind: "error", status: 404 }, category: "model", code: "model_unavailable" },
     { name: "policy", outcome: { kind: "error", status: 400, bodyKind: "policy_refusal" }, category: "policy", code: "policy_rejected" },
-    { name: "unknown-429", outcome: { kind: "error", status: 429, bodyKind: "unknown_429", retryAfter: "30" }, category: "rate_limit", code: "rate_limited" },
+    { name: "unknown-429", outcome: { kind: "error", status: 429, bodyKind: "unknown_429", retryAfter: "30" }, category: "rate_limit", code: "upstream_rate_limited" },
     { name: "shared-project", outcome: { kind: "error", status: 429, bodyKind: "shared_project_rate_limit" }, category: "rate_limit", code: "project_rate_limited" },
     { name: "503", outcome: { kind: "error", status: 503 }, category: "upstream", code: "upstream_unavailable" },
     { name: "transport-unknown", outcome: { kind: "error", status: 0, bodyKind: "transport_unknown" }, category: "transport_unknown", code: "upstream_result_unknown" },
@@ -604,6 +870,45 @@ test("R12 classifies 400/401/403/404/policy/unknown 429/shared limit/5xx/transpo
     expect(error.category).toBe(item.category);
     expect(error.code).toBe(item.code);
     expect(cooldowns.get("A", "gemini-helium-high")).toBeUndefined();
+  }
+
+  const entryCases: Array<{
+    name: string;
+    status: number;
+    body?: unknown;
+    fault?: boolean;
+    expectedStatus: number;
+    expectedCode: string;
+  }> = [
+    { name: "400", status: 400, body: { error: { message: "bad input private-sentinel" } }, expectedStatus: 400, expectedCode: "invalid_request" },
+    { name: "401", status: 401, body: { error: { message: "auth private-sentinel" } }, expectedStatus: 401, expectedCode: "authentication_failed" },
+    { name: "403", status: 403, body: { error: { message: "permission private-sentinel" } }, expectedStatus: 403, expectedCode: "permission_denied" },
+    { name: "404", status: 404, body: { error: { message: "model private-sentinel" } }, expectedStatus: 404, expectedCode: "model_unavailable" },
+    { name: "policy", status: 400, body: { error: { message: "Request blocked by safety policy private-sentinel" } }, expectedStatus: 400, expectedCode: "policy_rejected" },
+    { name: "unknown-429", status: 429, body: { error: { message: "too many requests private-sentinel" } }, expectedStatus: 429, expectedCode: "upstream_rate_limited" },
+    { name: "shared-project", status: 429, body: { error: { message: "Quota exceeded for quota metric 'Generate Content API requests per minute' private-sentinel" } }, expectedStatus: 429, expectedCode: "project_rate_limited" },
+    { name: "503", status: 503, body: { error: { message: "unavailable private-sentinel" } }, expectedStatus: 503, expectedCode: "upstream_unavailable" },
+    { name: "transport", status: 0, fault: true, expectedStatus: 502, expectedCode: "upstream_result_unknown" },
+  ];
+  for (const item of entryCases) {
+    const host = await createFakeHost();
+    host.upstream.setModelsResponse("A", availableModelsRaw(["gemini-helium-high"]));
+    if (item.fault) {
+      host.upstream.addTransportFault(
+        (url) => url.includes("v1internal:generateContent"),
+        new Error("socket hang up private-sentinel"),
+      );
+    } else {
+      host.upstream.setGenerateHandler("A", () => errorJson(item.status, item.body));
+    }
+    const response = await host.chat("A", makeRequest("gemini-helium-high"));
+    expect(response.status).toBe(item.expectedStatus);
+    const text = await response.text();
+    expect(text).not.toContain("private-sentinel");
+    const parsed = JSON.parse(text) as { error?: { code?: string; message?: string } };
+    expect(parsed.error?.code).toBe(item.expectedCode);
+    expect(host.upstream.generateCalls.length).toBeLessThanOrEqual(1);
+    expect(item.name.length).toBeGreaterThan(0);
   }
 });
 
@@ -726,12 +1031,44 @@ test("R14 old success does not clear a newer cooldown, expiry restores eligibili
   expect(afterExpiry.ok).toBe(true);
 
   now = T + 60_000;
-  const reauthorized = await scheduler.run({
+  const fallbackAttempts: string[] = [];
+  const staleCatalogScheduler = new SingleScheduler({
+    now: () => now,
+    catalogs: new CatalogStore([accountCatalog("A", "project-A", ["gemini-helium-high"], { authVersion: "v1" })]),
+    quotas: new QuotaStore(),
+    cooldowns,
+    generate: async (ctx) => {
+      fallbackAttempts.push(ctx.account.id);
+      return success();
+    },
+  });
+  const fallbackResult = await staleCatalogScheduler.run({
+    request: REQUEST,
+    accounts: [candidate("A", { authVersion: "v2" })],
+    config: { mode: "queue" },
+  });
+  expect(fallbackResult.ok).toBe(false);
+  expect(["model_unavailable", "catalog_unavailable"]).toContain(errorOf(fallbackResult).code);
+  expect(fallbackAttempts).toEqual([]);
+
+  const v2Attempts: string[] = [];
+  const v2Scheduler = new SingleScheduler({
+    now: () => now,
+    catalogs: new CatalogStore([accountCatalog("A", "project-A", ["gemini-helium-high"], { authVersion: "v2" })]),
+    quotas: new QuotaStore(),
+    cooldowns,
+    generate: async (ctx) => {
+      v2Attempts.push(ctx.account.id);
+      return success();
+    },
+  });
+  const reauthorized = await v2Scheduler.run({
     request: REQUEST,
     accounts: [candidate("A", { authVersion: "v2" })],
     config: { mode: "queue" },
   });
   expect(reauthorized.ok).toBe(true);
+  expect(v2Attempts).toEqual(["A"]);
   expect(cooldowns.wait("A", "v2", "gemini-helium-high", now)).toBe(0);
 });
 
@@ -777,4 +1114,31 @@ test("R15 rejects invalid scheduling mode, invalid tier configuration and unread
   expect(result.ok).toBe(false);
   expect(errorOf(result).code).toBe("configuration_unavailable");
   expect(attempts).toEqual([]);
+
+  const configFailureOptions: FakeHostOptions[] = [
+    { settings: { routing: { mode: "random" } } as unknown as FakeHostOptions["settings"] },
+    { settingsReadError: true },
+  ];
+  for (const options of configFailureOptions) {
+    const host = await createFakeHost(options);
+    let code: string | undefined;
+    if (isPluginError(host.configError)) code = host.configError.code;
+    if (!code) {
+      try {
+        const response = await host.chat("A", makeRequest("gemini-helium-high"));
+        if (response.status >= 400) {
+          try {
+            const parsed = (await response.json()) as { error?: { code?: string } };
+            code = parsed.error?.code;
+          } catch {
+            code = undefined;
+          }
+        }
+      } catch (error) {
+        if (isPluginError(error)) code = error.code;
+      }
+    }
+    expect(code).toBe("configuration_unavailable");
+    expect(host.upstream.generateCalls.length).toBe(0);
+  }
 });
