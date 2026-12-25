@@ -2,6 +2,7 @@ import { FIXED_ENDPOINTS } from "../config";
 import { failure } from "../errors";
 import type { ChatCompletionRequest, ChatMessage, ChatTool } from "../types";
 import type { SignatureStore, ToolContinuationState } from "./tools";
+import { conversationKeyForMessages } from "./tools";
 
 export interface BuildRequestInput {
   request: ChatCompletionRequest;
@@ -23,33 +24,21 @@ export interface UpstreamGenerateRequest {
 }
 
 const ALLOWED_ROLES = new Set(["system", "developer", "user", "assistant", "tool"]);
-const UNSUPPORTED_FIELDS = [
-  "response_format",
-  "audio",
-  "modalities",
-  "prediction",
-  "extra_body",
-  "protocol",
-  "top_k",
-  "parallel_tool_calls",
-  "functions",
-  "function_call",
-  "logprobs",
-  "top_logprobs",
-  "logit_bias",
-  "seed",
-  "presence_penalty",
-  "frequency_penalty",
-  "user",
-  "service_tier",
-  "store",
-  "metadata",
-  "stream_options",
-  "reasoning",
-  "reasoning_config",
-  "thinking",
-  "web_search_options",
-];
+const ALLOWED_REQUEST_KEYS = new Set([
+  "model",
+  "messages",
+  "tools",
+  "tool_choice",
+  "stream",
+  "temperature",
+  "top_p",
+  "max_tokens",
+  "max_completion_tokens",
+  "stop",
+  "n",
+  "reasoning_effort",
+  "project",
+]);
 
 function isPlainObject(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
@@ -78,6 +67,33 @@ function validateContentBlocks(content: unknown, role: string): void {
   badRequest("消息内容类型无效 invalid message content type");
 }
 
+function validateSchema(schema: unknown): void {
+  if (!isPlainObject(schema)) badRequest("工具参数 schema 无效 invalid tool schema", "invalid_tool");
+  if (schema.type !== undefined && typeof schema.type !== "string") {
+    badRequest("schema type 无效 invalid schema", "invalid_tool");
+  }
+  if (schema.properties !== undefined) {
+    if (!isPlainObject(schema.properties)) badRequest("schema properties 无效 invalid schema", "invalid_tool");
+    for (const property of Object.values(schema.properties)) validateSchema(property);
+  }
+  if (schema.items !== undefined) validateSchema(schema.items);
+  if (schema.required !== undefined) {
+    if (!Array.isArray(schema.required) || schema.required.some((item) => typeof item !== "string")) {
+      badRequest("schema required 无效 invalid schema", "invalid_tool");
+    }
+  }
+  if (
+    schema.additionalProperties !== undefined &&
+    typeof schema.additionalProperties !== "boolean" &&
+    !isPlainObject(schema.additionalProperties)
+  ) {
+    badRequest("schema additionalProperties 无效 invalid schema", "invalid_tool");
+  }
+  if (schema.enum !== undefined && !Array.isArray(schema.enum)) {
+    badRequest("schema enum 无效 invalid schema", "invalid_tool");
+  }
+}
+
 function validateTool(tool: unknown): void {
   if (!isPlainObject(tool)) badRequest("工具定义无效 invalid tool definition", "invalid_tool");
   if (tool.type !== "function") badRequest("仅支持 function 工具 invalid tool type", "invalid_tool");
@@ -103,27 +119,22 @@ function validateTool(tool: unknown): void {
   }
 }
 
-function validateSchema(schema: unknown): void {
-  if (!isPlainObject(schema)) badRequest("工具参数 schema 无效 invalid tool schema", "invalid_tool");
-  if (schema.type !== undefined && typeof schema.type !== "string") {
-    badRequest("schema type 无效 invalid schema", "invalid_tool");
-  }
-  if (schema.properties !== undefined) {
-    if (!isPlainObject(schema.properties)) badRequest("schema properties 无效 invalid schema", "invalid_tool");
-    for (const property of Object.values(schema.properties)) validateSchema(property);
-  }
-  if (schema.items !== undefined) validateSchema(schema.items);
-  if (schema.required !== undefined) {
-    if (!Array.isArray(schema.required) || schema.required.some((item) => typeof item !== "string")) {
-      badRequest("schema required 无效 invalid schema", "invalid_tool");
+function validateStop(stop: unknown): void {
+  const check = (value: unknown): void => {
+    if (typeof value !== "string" || value.length === 0 || value.length > 256) {
+      badRequest("stop 参数无效 invalid stop");
     }
+  };
+  if (typeof stop === "string") {
+    check(stop);
+    return;
   }
-  if (schema.additionalProperties !== undefined && typeof schema.additionalProperties !== "boolean" && !isPlainObject(schema.additionalProperties)) {
-    badRequest("schema additionalProperties 无效 invalid schema", "invalid_tool");
+  if (Array.isArray(stop)) {
+    if (stop.length === 0 || stop.length > 4) badRequest("stop 数量无效 invalid stop count");
+    for (const item of stop) check(item);
+    return;
   }
-  if (schema.enum !== undefined && !Array.isArray(schema.enum)) {
-    badRequest("schema enum 无效 invalid schema", "invalid_tool");
-  }
+  badRequest("stop 参数无效 invalid stop");
 }
 
 export function validateChatRequest(request: ChatCompletionRequest): void {
@@ -148,11 +159,17 @@ export function validateChatRequest(request: ChatCompletionRequest): void {
       if (!Array.isArray(rawMessage.tool_calls)) badRequest("tool_calls 格式无效 invalid tool_calls");
       for (const rawCall of rawMessage.tool_calls) {
         if (!isPlainObject(rawCall)) badRequest("工具调用无效 invalid tool call");
-        if (rawCall.type !== undefined && rawCall.type !== "function") badRequest("工具调用类型无效 invalid tool call", "invalid_tool");
+        if (rawCall.type !== undefined && rawCall.type !== "function") {
+          badRequest("工具调用类型无效 invalid tool call", "invalid_tool");
+        }
         const fn = rawCall.function;
         if (!isPlainObject(fn)) badRequest("工具调用函数无效 invalid tool call", "invalid_tool");
-        if (typeof fn.name !== "string" || fn.name.length === 0) badRequest("工具调用名称无效 invalid tool call", "invalid_tool");
-        if (typeof fn.arguments !== "string") badRequest("工具调用参数必须是字符串 invalid tool call", "invalid_tool");
+        if (typeof fn.name !== "string" || fn.name.length === 0) {
+          badRequest("工具调用名称无效 invalid tool call", "invalid_tool");
+        }
+        if (typeof fn.arguments !== "string") {
+          badRequest("工具调用参数必须是字符串 invalid tool call", "invalid_tool");
+        }
       }
     }
   }
@@ -172,7 +189,9 @@ export function validateChatRequest(request: ChatCompletionRequest): void {
   if (request.tool_choice !== undefined) {
     const choice = request.tool_choice;
     if (typeof choice === "string") {
-      if (!["auto", "none", "required"].includes(choice)) badRequest("tool_choice 无效 invalid tool_choice", "invalid_tool");
+      if (!["auto", "none", "required"].includes(choice)) {
+        badRequest("tool_choice 无效 invalid tool_choice", "invalid_tool");
+      }
     } else if (isPlainObject(choice)) {
       if (choice.type !== "function") badRequest("tool_choice 类型无效 invalid tool_choice", "invalid_tool");
       const fn = choice.function;
@@ -188,32 +207,36 @@ export function validateChatRequest(request: ChatCompletionRequest): void {
   }
 
   const record = request as Record<string, unknown>;
-  for (const field of UNSUPPORTED_FIELDS) {
-    if (record[field] !== undefined) {
-      badRequest(`不支持的参数 unsupported parameter: ${field}`, "unsupported_parameter");
+  for (const key of Object.keys(record)) {
+    if (record[key] !== undefined && !ALLOWED_REQUEST_KEYS.has(key)) {
+      badRequest(`不支持的参数 unsupported parameter: ${key}`, "unsupported_parameter");
     }
   }
   if (record.n !== undefined && record.n !== 1) {
     badRequest("不支持的参数 unsupported parameter: n", "unsupported_parameter");
   }
-  if (record.temperature !== undefined && (typeof record.temperature !== "number" || !Number.isFinite(record.temperature))) {
-    badRequest("temperature 无效 invalid temperature");
+  if (record.temperature !== undefined) {
+    const value = record.temperature;
+    if (typeof value !== "number" || !Number.isFinite(value) || value < 0 || value > 2) {
+      badRequest("temperature 超出范围 invalid temperature");
+    }
   }
-  if (record.top_p !== undefined && (typeof record.top_p !== "number" || !Number.isFinite(record.top_p))) {
-    badRequest("top_p 无效 invalid top_p");
+  if (record.top_p !== undefined) {
+    const value = record.top_p;
+    if (typeof value !== "number" || !Number.isFinite(value) || value <= 0 || value > 1) {
+      badRequest("top_p 超出范围 invalid top_p");
+    }
   }
   for (const key of ["max_tokens", "max_completion_tokens"]) {
     const value = record[key];
-    if (value !== undefined && (typeof value !== "number" || !Number.isFinite(value) || value <= 0)) {
-      badRequest(`${key} 无效 invalid ${key}`);
+    if (
+      value !== undefined &&
+      (typeof value !== "number" || !Number.isInteger(value) || value <= 0 || value > 1_000_000)
+    ) {
+      badRequest(`${key} 超出范围 invalid ${key}`);
     }
   }
-  if (record.stop !== undefined) {
-    const stop = record.stop;
-    if (typeof stop !== "string" && !(Array.isArray(stop) && stop.every((item) => typeof item === "string"))) {
-      badRequest("stop 参数无效 invalid stop");
-    }
-  }
+  if (record.stop !== undefined) validateStop(record.stop);
   if (record.reasoning_effort !== undefined && typeof record.reasoning_effort !== "string") {
     badRequest("reasoning_effort 无效 invalid reasoning_effort");
   }
@@ -240,7 +263,7 @@ function parseArguments(argumentsText: string): Record<string, unknown> {
   return parsed;
 }
 
-function inlineSignature(call: ChatMessage["tool_calls"] extends Array<infer T> | undefined ? T : never): string | undefined {
+function inlineSignature(call: unknown): string | undefined {
   if (!isPlainObject(call)) return undefined;
   const extra = call.extra_content;
   if (!isPlainObject(extra)) return undefined;
@@ -290,7 +313,8 @@ export function buildGenerateRequest(input: BuildRequestInput): UpstreamGenerate
   let toolGroupIndex: number | null = null;
   const now = input.now ?? Date.now();
 
-  for (const message of request.messages) {
+  for (let messageIndex = 0; messageIndex < request.messages.length; messageIndex += 1) {
+    const message = request.messages[messageIndex] as ChatMessage;
     if (message.role === "system" || message.role === "developer") {
       const text = contentText(message.content);
       if (text.length > 0) systemParts.push(text);
@@ -308,6 +332,7 @@ export function buildGenerateRequest(input: BuildRequestInput): UpstreamGenerate
       const text = contentText(message.content);
       if (text.length > 0) parts.push({ text });
       const toolCalls = Array.isArray(message.tool_calls) ? message.tool_calls : [];
+      const conversationKey = conversationKeyForMessages(request.messages, messageIndex);
       for (const rawCall of toolCalls) {
         const id = rawCall.id;
         if (typeof id !== "string" || id.length === 0) badRequest("工具调用缺少 ID invalid tool call id", "invalid_tool");
@@ -316,6 +341,7 @@ export function buildGenerateRequest(input: BuildRequestInput): UpstreamGenerate
         const argumentsText = rawCall.function.arguments;
         const args = parseArguments(argumentsText);
         calls.set(id, { name, args });
+        const inline = inlineSignature(rawCall);
         let signature: string | undefined;
         if (input.signatures) {
           signature = input.signatures.resolve(
@@ -323,13 +349,16 @@ export function buildGenerateRequest(input: BuildRequestInput): UpstreamGenerate
             input.upstreamModel,
             { id, name, arguments: argumentsText, args },
             now,
+            conversationKey,
           );
-        }
-        if (signature === undefined) {
-          signature = inlineSignature(rawCall);
-        }
-        if (input.signatures && signature === undefined) {
-          badRequest("工具调用签名无法安全续接 invalid tool signature continuation");
+          if (signature === undefined) {
+            badRequest("工具调用签名无法安全续接 invalid tool signature continuation");
+          }
+          if (inline !== undefined && inline !== signature) {
+            badRequest("工具调用签名冲突 invalid tool signature conflict");
+          }
+        } else {
+          signature = inline;
         }
         const part: Record<string, unknown> = {
           functionCall: { id, name, args },

@@ -10,7 +10,7 @@ import type {
   SchedulerAttempt,
   SchedulerResult,
 } from "../types";
-import { KNOWN_EFFORTS, resolveModelForAccount } from "../models/naming";
+import { resolveModelForAccount } from "../models/naming";
 import type { CatalogStore } from "../models/catalog";
 import type { QuotaStore } from "../quota/quota";
 import type { CooldownStore } from "./cooldown";
@@ -123,32 +123,15 @@ function cancelledError(): PluginError {
   return failure("cancelled", 499, "请求已取消 request cancelled", { category: "cancelled" });
 }
 
-function hasExplicitEffortSuffix(model: string): boolean {
-  if (/-tiered(?:-|$)/.test(model)) return true;
-  const lastDash = model.lastIndexOf("-");
-  if (lastDash > 0) {
-    return KNOWN_EFFORTS.has(model.slice(lastDash + 1));
-  }
-  return false;
-}
-
 function resolveSchedulerModel(
   catalog: Parameters<typeof resolveModelForAccount>[0],
   request: ChatCompletionRequest,
 ): ResolvedModel {
-  const resolved = resolveModelForAccount(catalog, {
+  return resolveModelForAccount(catalog, {
     model: request.model,
     effort: request.reasoning_effort,
     bodyEffort: request.reasoning_effort,
   });
-  if (!resolved.exact && hasExplicitEffortSuffix(request.model)) {
-    throw failure("model_unavailable", 404, `模型不可用 model unavailable: ${request.model}`);
-  }
-  return resolved;
-}
-
-function catalogForAccount(catalogs: CatalogStore, account: CandidateAccount) {
-  return catalogs.get(account.id, account.authVersion) ?? catalogs.get(account.id);
 }
 
 function isAbortLike(error: unknown, signal?: AbortSignal): boolean {
@@ -160,6 +143,7 @@ function isAbortLike(error: unknown, signal?: AbortSignal): boolean {
 export class SingleScheduler {
   private readonly deps: SchedulerDeps;
   private balancedCursor = 0;
+  private readonly quotaRefreshes = new Map<string, { promise: Promise<void>; at: number }>();
 
   constructor(deps: SchedulerDeps) {
     this.deps = deps;
@@ -183,18 +167,39 @@ export class SingleScheduler {
     const attempts: SchedulerAttempt[] = [];
     const fixedId = config.fixedAccount as string;
     const account = input.accounts.find((candidate) => candidate.id === fixedId);
-    if (!account || !inSamePool(account) || account.enabled === false || account.authorized === false) {
+    if (!account) {
       return {
         ok: false,
-        error: failure("fixed_account_unavailable", 403, `固定账号不可用 fixed account unavailable: ${fixedId}`),
+        error: failure("fixed_account_missing", 404, `固定账号不存在 fixed account missing: ${fixedId}`),
         attempts,
       };
     }
-    const catalog = catalogForAccount(this.deps.catalogs, account);
+    if (!inSamePool(account) || account.enabled === false) {
+      return {
+        ok: false,
+        error: failure("fixed_account_disabled", 403, `固定账号已禁用 fixed account disabled: ${fixedId}`),
+        attempts,
+      };
+    }
+    if (account.authorized === false) {
+      return {
+        ok: false,
+        error: failure("fixed_account_unauthorized", 403, `固定账号未授权 fixed account unauthorized: ${fixedId}`),
+        attempts,
+      };
+    }
+    const catalog = this.deps.catalogs.get(account.id, account.authVersion);
     if (!catalog) {
       return {
         ok: false,
         error: failure("model_unavailable", 404, `固定账号目录不可用 model unavailable: ${input.request.model}`),
+        attempts,
+      };
+    }
+    if (catalog.project !== account.project) {
+      return {
+        ok: false,
+        error: failure("route_configuration_changed", 409, "账号项目与目录不一致 route configuration changed"),
         attempts,
       };
     }
@@ -276,18 +281,33 @@ export class SingleScheduler {
       id: account.id,
       authVersion: account.authVersion,
       project: account.project,
+      plan: account.plan,
+      credentialRef: account.credentialRef,
       enabled: account.enabled,
       authorized: account.authorized,
     }));
+    const rawConfig = input.config as unknown as Record<string, unknown>;
+    const configSnapshot = {
+      mode: rawConfig?.mode,
+      preferredTier: rawConfig?.preferredTier,
+      fixedAccount: rawConfig?.fixedAccount,
+      autoSwitch: rawConfig?.autoSwitch,
+    };
     const configChanged = (): boolean =>
       snapshot.some(
         (item) =>
           item.ref.id !== item.id ||
           item.ref.authVersion !== item.authVersion ||
           item.ref.project !== item.project ||
+          item.ref.plan !== item.plan ||
+          item.ref.credentialRef !== item.credentialRef ||
           item.ref.enabled !== item.enabled ||
           item.ref.authorized !== item.authorized,
-      );
+      ) ||
+      rawConfig?.mode !== configSnapshot.mode ||
+      rawConfig?.preferredTier !== configSnapshot.preferredTier ||
+      rawConfig?.fixedAccount !== configSnapshot.fixedAccount ||
+      rawConfig?.autoSwitch !== configSnapshot.autoSwitch;
 
     const seen = new Set<string>();
     const pool: CandidateAccount[] = [];
@@ -317,9 +337,13 @@ export class SingleScheduler {
     const quotaBlocked: Array<{ until: number }> = [];
 
     for (const account of pool) {
-      const catalog = catalogForAccount(this.deps.catalogs, account);
+      const catalog = this.deps.catalogs.get(account.id, account.authVersion);
       if (!catalog) {
-        if (!modelError) modelError = failure("model_unavailable", 404, `模型不可用 model unavailable: ${input.request.model}`);
+        if (!modelError) modelError = failure("catalog_unavailable", 404, `模型目录不可用 catalog unavailable: ${account.id}`);
+        continue;
+      }
+      if (catalog.project !== account.project) {
+        if (!modelError) modelError = failure("route_configuration_changed", 409, "账号项目与目录不一致 route configuration changed");
         continue;
       }
       let resolved: ResolvedModel;
@@ -466,10 +490,17 @@ export class SingleScheduler {
           code: "rate_limited",
         });
         if (this.deps.refreshQuota) {
-          try {
-            await this.deps.refreshQuota(account, resolved);
-          } catch {
-            // quota refresh is best-effort; cooldown is already recorded
+          const refreshKey = `${account.id}|${account.authVersion}|${resolved.upstreamModel}`;
+          const existing = this.quotaRefreshes.get(refreshKey);
+          if (!existing || (existing.at !== attemptNow && attemptNow - existing.at >= 1000)) {
+            const refreshPromise = Promise.resolve()
+              .then(() => this.deps.refreshQuota?.(account, resolved))
+              .then(() => undefined)
+              .catch(() => undefined);
+            this.quotaRefreshes.set(refreshKey, { promise: refreshPromise, at: attemptNow });
+            await refreshPromise;
+          } else if (existing.promise) {
+            await existing.promise;
           }
         }
         const error = failure(outcome.error?.code ?? "rate_limited", 429, "上游账号限流 upstream rate limited", {

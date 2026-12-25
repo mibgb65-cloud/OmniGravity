@@ -8,6 +8,38 @@ export interface RebuildCheckOptions {
   expectedIdentity?: string;
 }
 
+function deepEqual(left: unknown, right: unknown): boolean {
+  if (left === right) return true;
+  if (typeof left !== "object" || typeof right !== "object" || left === null || right === null) return false;
+  if (Array.isArray(left) || Array.isArray(right)) {
+    if (!Array.isArray(left) || !Array.isArray(right) || left.length !== right.length) return false;
+    return left.every((item, index) => deepEqual(item, right[index]));
+  }
+  const leftRecord = left as Record<string, unknown>;
+  const rightRecord = right as Record<string, unknown>;
+  const leftKeys = Object.keys(leftRecord).sort();
+  const rightKeys = Object.keys(rightRecord).sort();
+  if (leftKeys.length !== rightKeys.length) return false;
+  return leftKeys.every((key, index) => key === rightKeys[index] && deepEqual(leftRecord[key], rightRecord[key]));
+}
+
+function containsSubject(value: unknown, expected: string): boolean {
+  if (typeof value === "string") return value === expected;
+  if (Array.isArray(value)) return value.some((item) => containsSubject(item, expected));
+  if (value && typeof value === "object") {
+    return Object.values(value as Record<string, unknown>).some((item) => containsSubject(item, expected));
+  }
+  return false;
+}
+
+function parseJson(text: string): unknown {
+  try {
+    return JSON.parse(text);
+  } catch {
+    return undefined;
+  }
+}
+
 export async function runContainerRebuildCheck(
   options: RebuildCheckOptions,
   adapter: DockerAdapter,
@@ -29,30 +61,39 @@ export async function runContainerRebuildCheck(
     const volumeOk = volumeResult.code === 0;
     checks.push({ name: "volume-persisted", ok: volumeOk });
 
-    const settingsResult = await second.exec(["cat", "/config/settings.json"]);
-    const settingsRestored = settingsResult.code === 0 && settingsResult.stdout.trim().length > 0;
+    const settingsResult = await second.exec(["cat", "/config/magpie/settings.json"]);
+    const settingsJson = settingsResult.code === 0 ? parseJson(settingsResult.stdout) : undefined;
+    const settingsRestored =
+      settingsResult.code === 0 &&
+      settingsJson !== undefined &&
+      (options.expectedSettings === undefined || deepEqual(settingsJson, options.expectedSettings));
     checks.push({ name: "settings-restored", ok: settingsRestored });
 
-    const identityResult = await second.exec(["cat", "/config/auth.json"]);
-    const identityRestored = identityResult.code === 0 && identityResult.stdout.trim().length > 0;
+    const identityResult = await second.exec(["cat", "/config/magpie/plugin-auth.json"]);
+    const identityJson = identityResult.code === 0 ? parseJson(identityResult.stdout) : undefined;
+    const identityRestored =
+      identityResult.code === 0 &&
+      identityJson !== undefined &&
+      (options.expectedIdentity === undefined || containsSubject(identityJson, options.expectedIdentity));
     checks.push({ name: "identity-restored", ok: identityRestored });
 
-    const refreshResult = await second.exec(["bun", "-e", "refresh"]);
-    const refreshWorked = refreshResult.code === 0;
+    const refreshProbe = await adapter.probeHttp("http://127.0.0.1:3425/magpie/refresh");
+    let refreshBody: Record<string, unknown> | undefined;
+    if (refreshProbe.body) {
+      const parsed = parseJson(refreshProbe.body);
+      if (parsed && typeof parsed === "object") refreshBody = parsed as Record<string, unknown>;
+    }
+    const refreshWorked = refreshProbe.status === 200 && refreshBody?.refreshed === true;
     checks.push({ name: "refresh-worked", ok: refreshWorked });
 
-    const probe = await adapter.probeHttp("http://127.0.0.1:8080/health");
-    let body: Record<string, unknown> = {};
-    if (probe.body) {
-      try {
-        const parsed = JSON.parse(probe.body);
-        if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) body = parsed as Record<string, unknown>;
-      } catch {
-        body = {};
-      }
+    const inferenceProbe = await adapter.probeHttp("http://127.0.0.1:3425/magpie/chat");
+    let inferenceBody: Record<string, unknown> | undefined;
+    if (inferenceProbe.body) {
+      const parsed = parseJson(inferenceProbe.body);
+      if (parsed && typeof parsed === "object") inferenceBody = parsed as Record<string, unknown>;
     }
-    const choices = Array.isArray(body.choices) ? body.choices : [];
-    const inferenceWorked = probe.status === 200 && choices.length > 0;
+    const choices = Array.isArray(inferenceBody?.choices) ? inferenceBody?.choices : [];
+    const inferenceWorked = inferenceProbe.status === 200 && choices.length > 0;
     checks.push({ name: "inference-worked", ok: inferenceWorked });
 
     const ok =

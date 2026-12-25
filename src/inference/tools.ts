@@ -8,6 +8,7 @@ export interface SignatureSeed {
   args: unknown;
   signature: string;
   expiresAt?: number;
+  conversationKey?: string;
 }
 
 export interface ToolCallInput {
@@ -25,6 +26,11 @@ export interface ToolContinuationState {
   calls?: ToolCallInput[];
 }
 
+export interface RememberOptions {
+  conversationKey?: string;
+  expiresAt?: number;
+}
+
 interface StoredSignature {
   accountKey: string;
   model: string;
@@ -33,6 +39,7 @@ interface StoredSignature {
   args: unknown;
   signature: string;
   expiresAt?: number;
+  conversationKey?: string;
 }
 
 function canonicalize(value: unknown): string {
@@ -55,6 +62,23 @@ function entryKey(accountKey: string, model: string, id: string): string {
   return `${accountKey}\u0000${model}\u0000${id}`;
 }
 
+function messageForKey(message: unknown): unknown {
+  if (!message || typeof message !== "object" || Array.isArray(message)) return message;
+  const record = message as Record<string, unknown>;
+  const keys = ["role", "content", "tool_call_id", "tool_calls"];
+  const out: Record<string, unknown> = {};
+  for (const key of keys) {
+    if (record[key] !== undefined) out[key] = record[key];
+  }
+  return out;
+}
+
+export function conversationKeyForMessages(messages: unknown[], beforeIndex = messages.length): string {
+  if (!Array.isArray(messages)) return "";
+  const slice = messages.slice(0, Math.max(0, Math.min(beforeIndex, messages.length))).map(messageForKey);
+  return canonicalize(slice);
+}
+
 export class SignatureStore {
   private readonly entries = new Map<string, StoredSignature>();
 
@@ -67,12 +91,13 @@ export class SignatureStore {
         name: seed.name,
         args: seed.args,
         signature: seed.signature,
-        expiresAt: seed.expiresAt,
+        ...(seed.expiresAt !== undefined ? { expiresAt: seed.expiresAt } : {}),
+        ...(seed.conversationKey !== undefined ? { conversationKey: seed.conversationKey } : {}),
       });
     }
   }
 
-  remember(accountKey: string, model: string, calls: ToolCallInput[]): void {
+  remember(accountKey: string, model: string, calls: ToolCallInput[], options: RememberOptions = {}): void {
     for (const call of calls) {
       if (!call || typeof call.signature !== "string" || call.signature.length === 0) continue;
       if (!call.id || !call.name) continue;
@@ -84,6 +109,8 @@ export class SignatureStore {
         name: call.name,
         args: args ?? {},
         signature: call.signature,
+        ...(options.expiresAt !== undefined ? { expiresAt: options.expiresAt } : {}),
+        ...(options.conversationKey !== undefined ? { conversationKey: options.conversationKey } : {}),
       });
     }
   }
@@ -93,10 +120,17 @@ export class SignatureStore {
     model: string,
     call: { id: string; name: string; arguments: string; args?: unknown },
     now?: number,
+    conversationKey?: string,
   ): string | undefined {
     const entry = this.entries.get(entryKey(accountKey, model, call.id));
     if (!entry) return undefined;
     if (entry.name !== call.name) return undefined;
+    if (entry.conversationKey !== undefined && conversationKey !== undefined && entry.conversationKey !== conversationKey) {
+      return undefined;
+    }
+    if (entry.conversationKey !== undefined && conversationKey === undefined) {
+      return undefined;
+    }
     if (entry.expiresAt !== undefined) {
       const reference = now ?? Date.now();
       if (entry.expiresAt <= reference) return undefined;
@@ -131,6 +165,7 @@ export class SignatureStore {
       id: entry.id,
       name: entry.name,
       ...(entry.expiresAt !== undefined ? { expiresAt: entry.expiresAt } : {}),
+      ...(entry.conversationKey !== undefined ? { hasConversation: true } : {}),
     }));
   }
 }
@@ -148,10 +183,12 @@ export function prepareToolContinuation(input: {
   const calls: ToolCallInput[] = [];
   const callIds = new Set<string>();
   const answered = new Set<string>();
-  for (const rawMessage of input.messages) {
+  for (let index = 0; index < input.messages.length; index += 1) {
+    const rawMessage = input.messages[index];
     if (!rawMessage || typeof rawMessage !== "object") continue;
     const message = rawMessage as Record<string, unknown>;
     if (message.role === "assistant" && Array.isArray(message.tool_calls)) {
+      const conversationKey = conversationKeyForMessages(input.messages, index);
       for (const rawCall of message.tool_calls) {
         if (!rawCall || typeof rawCall !== "object") {
           throw failure("invalid_request", 400, "工具调用无效 invalid tool call");
@@ -169,7 +206,8 @@ export function prepareToolContinuation(input: {
         if (args === undefined || typeof args !== "object" || args === null || Array.isArray(args)) {
           throw failure("invalid_request", 400, "工具调用参数无效 invalid tool arguments");
         }
-        calls.push({ id, name, arguments: argumentsText, args });
+        const signature = input.signatures.resolve(input.accountKey, input.model, { id, name, arguments: argumentsText, args }, undefined, conversationKey);
+        calls.push({ id, name, arguments: argumentsText, args, ...(signature ? { signature } : {}) });
       }
     }
     if (message.role === "tool") {
@@ -187,11 +225,6 @@ export function prepareToolContinuation(input: {
     ...(input.conversationId ? { conversationId: input.conversationId } : {}),
     accountKey: input.accountKey,
     model: input.model,
-    calls: calls.map((call) => ({
-      ...call,
-      ...(input.signatures.resolve(input.accountKey, input.model, call)
-        ? { signature: input.signatures.resolve(input.accountKey, input.model, call) }
-        : {}),
-    })),
+    calls,
   };
 }

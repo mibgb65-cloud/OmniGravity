@@ -2,18 +2,40 @@ import http from "node:http";
 import { createHash } from "node:crypto";
 import { FIXED_ENDPOINTS } from "../config";
 import { failure, isPluginError } from "../errors";
-import type { PluginError } from "../errors";
 import type { AuthCallbackResult, AuthorizationSession } from "../types";
 import type { LoopbackBinder, LoopbackServer, ResolvedRuntime } from "../runtime";
 import { createCredentialVault } from "./credentials";
 import { evaluateAuthorizationReadiness, REQUIRED_SCOPES } from "./permissions";
 
+export interface ExistingAuthorization {
+  subject?: string;
+  authVersion?: string;
+  credentialRef?: string;
+  accountId?: string;
+}
+
+export interface AuthorizedRecord {
+  credentialRef: string;
+  expires: number;
+  subject: string;
+  email: string;
+  project: string;
+  plan: string;
+  tier?: string;
+  authVersion: string;
+  scopes: string[];
+  accountId: string;
+}
+
 export interface OAuthStartOptions {
   runtime: ResolvedRuntime;
   inputs?: Record<string, unknown>;
   signal?: AbortSignal;
-  existingAccount?: { subject?: string; authVersion?: string };
+  existingAccount?: ExistingAuthorization;
   accountKey?: string;
+  resolveExisting?: (subject: string) => ExistingAuthorization | undefined;
+  beforePersist?: (record: AuthorizedRecord) => Promise<void> | void;
+  onAuthorized?: (record: AuthorizedRecord) => Promise<void> | void;
 }
 
 export interface TokenResult {
@@ -45,10 +67,6 @@ function failureResult(error: unknown): AuthCallbackResult {
   return { type: "failed", error: "授权失败 authorization failed", code: "authorization_failed" };
 }
 
-function abortableSignal(signal: AbortSignal | undefined): AbortSignal | undefined {
-  return signal;
-}
-
 export function planForTier(tier: string | undefined): string {
   const normalized = (tier ?? "").trim().toLowerCase();
   if (normalized === "g1-ultra-tier" || normalized === "ultra-20x" || normalized === "ultra 20x") return "Ultra 20x";
@@ -56,6 +74,15 @@ export function planForTier(tier: string | undefined): string {
   if (normalized === "g1-pro-tier" || normalized === "pro") return "Pro";
   if (normalized === "free-tier" || normalized === "free") return "Free";
   return tier && tier.trim().length > 0 ? tier.trim() : "Unknown";
+}
+
+function bumpVersion(previous: string): string {
+  const match = /^(.*?)(\d+)$/.exec(previous);
+  if (match) {
+    const next = Number.parseInt(match[2], 10) + 1;
+    return `${match[1]}${next}`;
+  }
+  return `${previous}.2`;
 }
 
 export function buildAuthorizationUrl(input: {
@@ -143,8 +170,12 @@ export async function completeAuthorization(input: {
   clientId: string;
   clientSecret?: string;
   signal?: AbortSignal;
+  existingAccount?: ExistingAuthorization;
   existingSubject?: string;
   existingAuthVersion?: string;
+  resolveExisting?: (subject: string) => ExistingAuthorization | undefined;
+  beforePersist?: (record: AuthorizedRecord) => Promise<void> | void;
+  onAuthorized?: (record: AuthorizedRecord) => Promise<void> | void;
 }): Promise<AuthCallbackResult> {
   const { runtime } = input;
   if (!input.code) {
@@ -172,7 +203,8 @@ export async function completeAuthorization(input: {
           accept: "application/json",
         },
         body: form.toString(),
-        signal: abortableSignal(input.signal),
+        signal: input.signal,
+        redirect: "manual",
       });
     } catch {
       return {
@@ -225,6 +257,18 @@ export async function completeAuthorization(input: {
     if (!Number.isFinite(expiresAt) || expiresAt <= 1e12) {
       return { type: "failed", error: "有效期非法 invalid expiry", code: "invalid_expiry" };
     }
+    const tokenScopes =
+      typeof tokenBody.scope === "string" && tokenBody.scope.trim().length > 0
+        ? tokenBody.scope.split(/\s+/).filter(Boolean)
+        : [];
+    const missingTokenScopes = REQUIRED_SCOPES.filter((scope) => !tokenScopes.includes(scope));
+    if (missingTokenScopes.length > 0) {
+      return {
+        type: "failed",
+        error: `缺少所需权限 scope/cloud-platform (permission): ${missingTokenScopes.join(" ")}`,
+        code: "scope_mismatch",
+      };
+    }
     if (input.signal?.aborted) {
       return { type: "failed", error: "授权已取消 (cancelled)", code: "cancelled", cancelled: true };
     }
@@ -234,7 +278,8 @@ export async function completeAuthorization(input: {
       identityResponse = await runtime.transport(runtime.endpoints.userInfo, {
         method: "GET",
         headers: { authorization: `Bearer ${accessToken}`, accept: "application/json" },
-        signal: abortableSignal(input.signal),
+        signal: input.signal,
+        redirect: "manual",
       });
     } catch {
       return { type: "failed", error: "身份验证失败 identity verification failed (network)", code: "identity_unavailable" };
@@ -269,7 +314,8 @@ export async function completeAuthorization(input: {
           accept: "application/json",
         },
         body: JSON.stringify({}),
-        signal: abortableSignal(input.signal),
+        signal: input.signal,
+        redirect: "manual",
       });
     } catch {
       return { type: "failed", error: "项目不可用或无访问权限 project unavailable (network)", code: "project_unavailable" };
@@ -294,15 +340,39 @@ export async function completeAuthorization(input: {
       (typeof currentTier?.id === "string" && currentTier.id) ||
       "";
     const plan = planForTier(tier);
-    const scopes =
-      typeof tokenBody.scope === "string" && tokenBody.scope.trim().length > 0
-        ? tokenBody.scope.split(/\s+/).filter(Boolean)
-        : [...REQUIRED_SCOPES];
+    const scopes = tokenScopes;
 
-    const credentialRef = `og-cred-${subject}`;
-    const authVersion = input.existingAuthVersion ?? "v1";
+    const existing: ExistingAuthorization | undefined =
+      input.existingAccount && (!input.existingAccount.subject || input.existingAccount.subject === subject)
+        ? input.existingAccount
+        : input.resolveExisting?.(subject);
+    const authVersion = existing?.authVersion ? bumpVersion(existing.authVersion) : "v1";
+    const credentialRef =
+      authVersion === "v1" && !existing?.authVersion
+        ? `og-cred-${subject}`
+        : `og-cred-${subject}-${authVersion}`;
+    const accountId = existing?.accountId ?? subject;
     if (input.signal?.aborted) {
       return { type: "failed", error: "授权已取消 (cancelled)", code: "cancelled", cancelled: true };
+    }
+    const record: AuthorizedRecord = {
+      credentialRef,
+      expires: expiresAt,
+      subject,
+      email,
+      project,
+      plan,
+      tier,
+      authVersion,
+      scopes,
+      accountId,
+    };
+    if (input.beforePersist) {
+      try {
+        await input.beforePersist(record);
+      } catch (error) {
+        return failureResult(error);
+      }
     }
     const vault = createCredentialVault(runtime.secretStore);
     try {
@@ -320,6 +390,13 @@ export async function completeAuthorization(input: {
     } catch (error) {
       return failureResult(error);
     }
+    if (input.onAuthorized) {
+      try {
+        await input.onAuthorized(record);
+      } catch {
+        // post-persist bookkeeping must not turn a saved authorization into a failure
+      }
+    }
     return {
       type: "success",
       credentialRef,
@@ -331,7 +408,7 @@ export async function completeAuthorization(input: {
       tier,
       authVersion,
       scopes,
-      accountId: subject,
+      accountId,
     };
   } catch (error) {
     return failureResult(error);
@@ -380,6 +457,7 @@ export async function refreshOAuthToken(input: {
       },
       body: form.toString(),
       signal: input.signal,
+      redirect: "manual",
     });
   } catch {
     throw failure("credential_temporarily_unavailable", 503, "刷新临时失败 refresh temporarily unavailable", {
@@ -390,7 +468,13 @@ export async function refreshOAuthToken(input: {
   if (response.status === 400 || response.status === 401 || response.status === 403) {
     const body = await safeJson(response);
     const errorCode = typeof body?.error === "string" ? body.error : "";
-    if (errorCode === "invalid_grant" || errorCode === "unauthorized_client" || errorCode === "access_denied" || response.status === 401 || response.status === 403) {
+    if (
+      errorCode === "invalid_grant" ||
+      errorCode === "unauthorized_client" ||
+      errorCode === "access_denied" ||
+      response.status === 401 ||
+      response.status === 403
+    ) {
       throw failure("sign_in_expired", 401, "登录已失效，请重新授权 sign-in expired (invalid_grant)", {
         signIn: "expired",
       });
@@ -420,7 +504,8 @@ export async function refreshOAuthToken(input: {
   if (!Number.isFinite(expiresAt) || expiresAt <= 1e12) {
     throw failure("invalid_expiry", 502, "有效期非法 invalid expiry", { category: "auth" });
   }
-  const refreshToken = typeof body.refresh_token === "string" && body.refresh_token.length > 0 ? body.refresh_token : undefined;
+  const refreshToken =
+    typeof body.refresh_token === "string" && body.refresh_token.length > 0 ? body.refresh_token : undefined;
   return {
     accessToken,
     ...(refreshToken ? { refreshToken } : {}),
@@ -517,7 +602,9 @@ export async function startLoopbackAuthorization(options: OAuthStartOptions): Pr
   const beginExchange = (code: string): Promise<AuthCallbackResult> => {
     if (exchangePromise) return exchangePromise;
     if (finalized || cancelled || timedOut) {
-      return Promise.resolve(result ?? { type: "failed", error: "授权会话已结束 (session closed)", code: "session_closed", cancelled: true });
+      return Promise.resolve(
+        result ?? { type: "failed", error: "授权会话已结束 (session closed)", code: "session_closed", cancelled: true },
+      );
     }
     exchangePromise = completeAuthorization({
       runtime,
@@ -527,8 +614,11 @@ export async function startLoopbackAuthorization(options: OAuthStartOptions): Pr
       clientId: app.clientId,
       clientSecret: app.clientSecret,
       signal: sessionAbort.signal,
+      existingAccount: options.existingAccount,
       existingSubject: options.existingAccount?.subject,
-      existingAuthVersion: options.existingAccount?.authVersion,
+      resolveExisting: options.resolveExisting,
+      beforePersist: options.beforePersist,
+      onAuthorized: options.onAuthorized,
     })
       .then((outcome) => {
         finalize(outcome);
@@ -618,7 +708,7 @@ export async function startLoopbackAuthorization(options: OAuthStartOptions): Pr
           finalize({
             type: "failed",
             error: "授权失败 authorization failed (provider error)",
-            code: errorValue || "authorization_failed",
+            code: "authorization_failed",
           });
           send(400, "<html><body>授权失败 (authorization failed)</body></html>");
           return;
@@ -691,7 +781,9 @@ export async function startLoopbackAuthorization(options: OAuthStartOptions): Pr
   const callback = async (code?: string, callbackOptions?: { signal?: AbortSignal }): Promise<AuthCallbackResult> => {
     if (result) return result;
     if (finalized) {
-      return result ?? { type: "failed", error: "授权会话已结束 (session closed)", code: "session_closed", cancelled: true };
+      return (
+        result ?? { type: "failed", error: "授权会话已结束 (session closed)", code: "session_closed", cancelled: true }
+      );
     }
     if (callbackOptions?.signal?.aborted) {
       cancelSession("cancelled");
@@ -699,7 +791,11 @@ export async function startLoopbackAuthorization(options: OAuthStartOptions): Pr
     }
     if (exchangePromise) return exchangePromise;
     if (typeof code === "string" && code.length > 0) {
-      return beginExchange(code);
+      return {
+        type: "failed",
+        error: "回调尚未通过本次回环校验 callback not validated by loopback",
+        code: "callback_unverified",
+      };
     }
     return resultPromise;
   };

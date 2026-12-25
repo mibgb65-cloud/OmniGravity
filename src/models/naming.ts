@@ -74,6 +74,12 @@ function unavailable(model: string): never {
   throw failure("model_unavailable", 404, `模型不可用 model unavailable: ${model}`);
 }
 
+function routableEntry(catalog: AccountCatalog, id: string) {
+  if (!catalog || !catalog.routable) return undefined;
+  if (!Object.prototype.hasOwnProperty.call(catalog.routable, id)) return undefined;
+  return catalog.routable[id];
+}
+
 function unsupportedEffort(model: string, effort: string): never {
   throw failure("unsupported_effort", 400, `不支持的档位 unsupported effort: ${effort} (model ${model})`);
 }
@@ -92,7 +98,7 @@ export function resolveModelForAccount(catalog: AccountCatalog, request: ModelRe
   const model = request?.model;
   if (typeof model !== "string" || model.length === 0) unavailable(String(model ?? ""));
 
-  const exactEntry = catalog.routable[model];
+  const exactEntry = routableEntry(catalog, model);
   if (exactEntry) {
     return {
       requestedModel: model,
@@ -119,7 +125,7 @@ export function resolveModelForAccount(catalog: AccountCatalog, request: ModelRe
     }
     for (const variant of variants) {
       const candidate = `${variant}${suffix}-${effectiveEffort}`;
-      const entry = catalog.routable[candidate];
+      const entry = routableEntry(catalog, candidate);
       if (entry) {
         return {
           requestedModel: model,
@@ -139,7 +145,7 @@ export function resolveModelForAccount(catalog: AccountCatalog, request: ModelRe
 
   for (const variant of variants) {
     const bareCandidate = `${variant}${suffix}`;
-    const bareEntry = catalog.routable[bareCandidate];
+    const bareEntry = routableEntry(catalog, bareCandidate);
     if (bareEntry) {
       return {
         requestedModel: model,
@@ -154,7 +160,7 @@ export function resolveModelForAccount(catalog: AccountCatalog, request: ModelRe
   for (const effort of DEFAULT_EFFORT_ORDER) {
     for (const variant of variants) {
       const candidate = `${variant}${suffix}-${effort}`;
-      const entry = catalog.routable[candidate];
+      const entry = routableEntry(catalog, candidate);
       if (entry) {
         return {
           requestedModel: model,

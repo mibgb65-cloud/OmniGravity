@@ -28,6 +28,116 @@ function byteLength(text: string): number {
   return new TextEncoder().encode(text).length;
 }
 
+interface StreamReadResult {
+  done: boolean;
+  value?: Uint8Array;
+}
+
+class SseProcessor {
+  private done = false;
+  private readonly decoder = new TextDecoder("utf-8");
+  private buffer = "";
+  private pendingData: string[] = [];
+  private pendingBytes = 0;
+  private readonly assembler: ReturnType<typeof createResponseAssembler>;
+  private readonly maxLineBytes: number;
+
+  constructor(options: TransformSseOptions, maxLineBytes: number) {
+    this.maxLineBytes = maxLineBytes;
+    this.assembler = createResponseAssembler({
+      model: options.model,
+      family: options.family,
+      now: options.now ?? (() => Date.now()),
+      maxTextBytes: options.maxTextBytes,
+      maxCalls: options.maxCalls,
+      onToolCalls: options.onToolCalls,
+    });
+  }
+
+  get doneSeen(): boolean {
+    return this.done;
+  }
+
+  private processPayload(payload: string): string | null {
+    if (payload === "[DONE]") {
+      this.done = true;
+      return null;
+    }
+    let data: unknown;
+    try {
+      data = JSON.parse(payload);
+    } catch {
+      invalidUpstream("invalid SSE JSON");
+    }
+    const chunk = this.assembler.accept(data);
+    return chunk ? JSON.stringify(chunk) : null;
+  }
+
+  private processLine(line: string): string | null {
+    if (line.endsWith("\r")) line = line.slice(0, -1);
+    if (byteLength(line) + 1 > this.maxLineBytes) invalidUpstream("SSE line too large");
+    if (line === "") {
+      if (this.pendingData.length === 0) return null;
+      const payload = this.pendingData.join("\n");
+      this.pendingData = [];
+      this.pendingBytes = 0;
+      return this.processPayload(payload);
+    }
+    if (line.startsWith(":")) return null;
+    if (line.startsWith("data:")) {
+      let value = line.slice(5);
+      if (value.startsWith(" ")) value = value.slice(1);
+      this.pendingBytes += byteLength(value) + 1;
+      if (this.pendingBytes > this.maxLineBytes) invalidUpstream("SSE event too large");
+      this.pendingData.push(value);
+      return null;
+    }
+    return null;
+  }
+
+  pushBytes(chunk: Uint8Array): string[] {
+    const text = this.decoder.decode(chunk, { stream: true });
+    this.buffer += text;
+    const outputs: string[] = [];
+    while (!this.done) {
+      const newlineIndex = this.buffer.indexOf("\n");
+      if (newlineIndex < 0) break;
+      const line = this.buffer.slice(0, newlineIndex);
+      this.buffer = this.buffer.slice(newlineIndex + 1);
+      const result = this.processLine(line);
+      if (result) outputs.push(result);
+    }
+    if (!this.done && this.buffer.length > 0 && byteLength(this.buffer) + 1 > this.maxLineBytes) {
+      invalidUpstream("SSE line too large");
+    }
+    return outputs;
+  }
+
+  end(): string[] {
+    const outputs: string[] = [];
+    if (!this.done) {
+      const tail = this.decoder.decode();
+      if (tail.length > 0) this.buffer += tail;
+      if (this.buffer.length > 0) {
+        const result = this.processLine(this.buffer);
+        this.buffer = "";
+        if (result) outputs.push(result);
+      }
+      if (!this.done && this.pendingData.length > 0) {
+        const payload = this.pendingData.join("\n");
+        this.pendingData = [];
+        this.pendingBytes = 0;
+        const result = this.processPayload(payload);
+        if (result) outputs.push(result);
+      }
+    }
+    const finalResponse = this.assembler.finish();
+    if (!finalResponse) invalidUpstream("empty final response");
+    outputs.push("[DONE]");
+    return outputs;
+  }
+}
+
 export async function transformUpstreamJsonToChat(
   upstream: Response,
   options: {
@@ -35,6 +145,8 @@ export async function transformUpstreamJsonToChat(
     family?: string;
     now?: () => number;
     onToolCalls?: (calls: unknown[]) => void;
+    timeoutMs?: number;
+    signal?: AbortSignal;
   },
 ): Promise<Response> {
   if (!contentTypeOf(upstream).includes("application/json")) {
@@ -44,12 +156,28 @@ export async function transformUpstreamJsonToChat(
     invalidUpstream("unexpected status");
   }
   if (!upstream.body) invalidUpstream("empty body");
+  if (options.signal?.aborted) throw new DOMException("The operation was aborted", "AbortError");
   const reader = upstream.body.getReader();
-  const chunks: Uint8Array[] = [];
-  let total = 0;
+  let timedOut = false;
+  let rejectDeadline: ((reason: unknown) => void) | undefined;
+  const deadline = new Promise<never>((_, reject) => {
+    rejectDeadline = reject;
+  });
+  deadline.catch(() => undefined);
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const onAbort = () => rejectDeadline?.(new DOMException("The operation was aborted", "AbortError"));
+  options.signal?.addEventListener("abort", onAbort, { once: true });
+  if (options.timeoutMs !== undefined && options.timeoutMs > 0) {
+    timer = setTimeout(() => {
+      timedOut = true;
+      rejectDeadline?.(new DOMException("The operation timed out", "TimeoutError"));
+    }, options.timeoutMs);
+  }
   try {
+    const chunks: Uint8Array[] = [];
+    let total = 0;
     for (;;) {
-      const { value, done } = await reader.read();
+      const { value, done } = await Promise.race([reader.read(), deadline]);
       if (done) break;
       if (value) {
         total += value.byteLength;
@@ -60,41 +188,182 @@ export async function transformUpstreamJsonToChat(
         chunks.push(value);
       }
     }
+    const merged = new Uint8Array(total);
+    let offset = 0;
+    for (const chunk of chunks) {
+      merged.set(chunk, offset);
+      offset += chunk.byteLength;
+    }
+    let text: string;
+    try {
+      text = new TextDecoder("utf-8", { fatal: true }).decode(merged);
+    } catch {
+      invalidUpstream("invalid utf-8");
+    }
+    let raw: unknown;
+    try {
+      raw = JSON.parse(text);
+    } catch {
+      invalidUpstream("invalid json");
+    }
+    const parsed = parseGenerateResponse(raw, {
+      model: options.model,
+      family: options.family,
+      now: options.now ? options.now() : Date.now(),
+      onToolCalls: options.onToolCalls,
+    });
+    return new Response(JSON.stringify(parsed), {
+      status: 200,
+      headers: { "content-type": "application/json; charset=utf-8" },
+    });
   } catch (error) {
-    if (error instanceof Error && error.name === "PluginError") throw error;
-    if (error && typeof error === "object" && "code" in error && (error as { code?: string }).code === "invalid_upstream_response") {
-      throw error;
+    if (timedOut) {
+      await reader.cancel().catch(() => undefined);
+      throw failure("upstream_timeout", 504, "上游响应超时 upstream response timed out", { category: "upstream" });
+    }
+    if (options.signal?.aborted) {
+      await reader.cancel().catch(() => undefined);
+      throw new DOMException("The operation was aborted", "AbortError");
     }
     throw error;
+  } finally {
+    if (timer !== undefined) clearTimeout(timer);
+    options.signal?.removeEventListener("abort", onAbort);
   }
-  const merged = new Uint8Array(total);
-  let offset = 0;
-  for (const chunk of chunks) {
-    merged.set(chunk, offset);
-    offset += chunk.byteLength;
+}
+
+export interface SsePreflightResult {
+  response?: Response;
+  error?: { status: number; code: string; message: string };
+}
+
+export async function preflightUpstreamSse(
+  upstream: Response,
+  options: TransformSseOptions,
+): Promise<SsePreflightResult> {
+  if (!contentTypeOf(upstream).includes("text/event-stream")) {
+    return {
+      error: {
+        status: 502,
+        code: "invalid_upstream_response",
+        message: "上游响应无效 invalid upstream response: unexpected media type",
+      },
+    };
   }
-  let text: string;
+  if (upstream.status < 200 || upstream.status >= 300) {
+    return {
+      error: {
+        status: 502,
+        code: "invalid_upstream_response",
+        message: "上游响应无效 invalid upstream response: unexpected status",
+      },
+    };
+  }
+  if (!upstream.body) {
+    return {
+      error: {
+        status: 502,
+        code: "invalid_upstream_response",
+        message: "上游响应无效 invalid upstream response: empty stream",
+      },
+    };
+  }
+  const maxLineBytes = options.maxLineBytes ?? DEFAULT_MAX_LINE_BYTES;
+  const processor = new SseProcessor({ ...options, onToolCalls: undefined }, maxLineBytes);
+  const reader = upstream.body.getReader();
+  const chunks: Uint8Array[] = [];
+  let pendingRead: Promise<StreamReadResult> | undefined;
+  let doneSeen = false;
+  let failureError: unknown;
+  let readError: unknown;
   try {
-    text = new TextDecoder("utf-8", { fatal: true }).decode(merged);
-  } catch {
-    invalidUpstream("invalid utf-8");
+    for (let index = 0; index < 64; index += 1) {
+      const readPromise: Promise<StreamReadResult> = reader.read();
+      let result: { kind: "timeout" } | { kind: "read"; value: StreamReadResult };
+      try {
+        result = await Promise.race([
+          readPromise.then((value) => ({ kind: "read" as const, value })),
+          new Promise<{ kind: "timeout" }>((resolve) => {
+            setTimeout(() => resolve({ kind: "timeout" }), 0);
+          }),
+        ]);
+      } catch (error) {
+        readError = error;
+        break;
+      }
+      if (result.kind === "timeout") {
+        pendingRead = readPromise;
+        break;
+      }
+      const { value, done } = result.value;
+      if (done) {
+        processor.end();
+        doneSeen = true;
+        break;
+      }
+      if (value) {
+        chunks.push(value);
+        const outputs = processor.pushBytes(value);
+        if (processor.doneSeen) {
+          processor.end();
+          doneSeen = true;
+          break;
+        }
+        if (outputs.length > 0) break;
+      }
+    }
+  } catch (error) {
+    failureError = error;
   }
-  let raw: unknown;
-  try {
-    raw = JSON.parse(text);
-  } catch {
-    invalidUpstream("invalid json");
+  if (failureError) {
+    await reader.cancel().catch(() => undefined);
+    const record = failureError as { status?: number; code?: string; message?: string };
+    return {
+      error: {
+        status: record?.status ?? 502,
+        code: record?.code ?? "invalid_upstream_response",
+        message: record?.message ?? "上游响应无效 invalid upstream response",
+      },
+    };
   }
-  const parsed = parseGenerateResponse(raw, {
-    model: options.model,
-    family: options.family,
-    now: options.now ? options.now() : Date.now(),
-    onToolCalls: options.onToolCalls,
+  const replay = new ReadableStream<Uint8Array>({
+    async pull(controller) {
+      if (chunks.length > 0) {
+        controller.enqueue(chunks.shift() as Uint8Array);
+        return;
+      }
+      if (doneSeen) {
+        controller.close();
+        return;
+      }
+      if (readError) {
+        controller.error(readError);
+        return;
+      }
+      try {
+        let result: StreamReadResult;
+        if (pendingRead) {
+          const pending = pendingRead;
+          pendingRead = undefined;
+          result = await pending;
+        } else {
+          result = await reader.read();
+        }
+        if (result.done) {
+          doneSeen = true;
+          controller.close();
+        } else if (result.value) {
+          controller.enqueue(result.value);
+        }
+      } catch (error) {
+        controller.error(error);
+      }
+    },
+    cancel(reason) {
+      return reader.cancel(reason).catch(() => undefined);
+    },
   });
-  return new Response(JSON.stringify(parsed), {
-    status: 200,
-    headers: { "content-type": "application/json; charset=utf-8" },
-  });
+  return { response: new Response(replay, { status: upstream.status, headers: upstream.headers }) };
 }
 
 export function transformUpstreamToChatSse(upstream: Response, options: TransformSseOptions): Response {
@@ -104,202 +373,121 @@ export function transformUpstreamToChatSse(upstream: Response, options: Transfor
   if (upstream.status < 200 || upstream.status >= 300) {
     invalidUpstream("unexpected status");
   }
+  if (!upstream.body) {
+    return new Response(
+      JSON.stringify({ error: { code: "invalid_upstream_response", message: "上游响应无效 invalid upstream response" } }),
+      { status: 502, headers: { "content-type": "application/json; charset=utf-8" } },
+    );
+  }
   const maxLineBytes = options.maxLineBytes ?? DEFAULT_MAX_LINE_BYTES;
-  const now = options.now ?? (() => Date.now());
-  const assembler = createResponseAssembler({
-    model: options.model,
-    family: options.family,
-    now,
-    maxTextBytes: options.maxTextBytes,
-    maxCalls: options.maxCalls,
-    onToolCalls: options.onToolCalls,
-  });
-
-  let reader: ReadableStreamDefaultReader<Uint8Array> | undefined;
-  let controllerRef: ReadableStreamDefaultController<Uint8Array> | undefined;
-  let encoder = new TextEncoder();
-  let decoder = new TextDecoder("utf-8");
-  let buffer = "";
-  let pendingData: string[] = [];
-  let finished = false;
-  let failed = false;
-  let cancelled = false;
-  let sawDone = false;
+  const processor = new SseProcessor(options, maxLineBytes);
+  const reader = upstream.body.getReader();
+  const encoder = new TextEncoder();
   let timer: ReturnType<typeof setTimeout> | undefined;
   let abortListener: (() => void) | undefined;
-
-  const cleanup = (): void => {
-    if (timer !== undefined) {
-      clearTimeout(timer);
-      timer = undefined;
-    }
-    if (abortListener && options.signal) {
-      options.signal.removeEventListener("abort", abortListener);
-      abortListener = undefined;
-    }
-  };
-
-  const fail = (error: unknown): void => {
-    if (failed || finished || cancelled) return;
-    failed = true;
-    cleanup();
-    const reason = error instanceof Error ? error : new Error(String(error));
-    try {
-      controllerRef?.error(reason);
-    } catch {
-      // controller may already be closed
-    }
-    if (reader) {
-      void reader.cancel(reason).catch(() => undefined);
-    } else if (upstream.body) {
-      void upstream.body.cancel(reason).catch(() => undefined);
-    }
-  };
-
-  const enqueue = (controller: ReadableStreamDefaultController<Uint8Array>, text: string): void => {
-    controller.enqueue(encoder.encode(text));
-  };
-
-  const processPayload = (payload: string): string | null => {
-    if (payload === "[DONE]") {
-      sawDone = true;
-      return null;
-    }
-    let data: unknown;
-    try {
-      data = JSON.parse(payload);
-    } catch {
-      invalidUpstream("invalid SSE JSON");
-    }
-    const chunk = assembler.accept(data);
-    return chunk ? JSON.stringify(chunk) : null;
-  };
-
-  const processLine = (line: string): string | null => {
-    if (line.endsWith("\r")) line = line.slice(0, -1);
-    if (byteLength(line) + 1 > maxLineBytes) invalidUpstream("SSE line too large");
-    if (line === "") {
-      if (pendingData.length === 0) return null;
-      const payload = pendingData.join("\n");
-      pendingData = [];
-      return processPayload(payload);
-    }
-    if (line.startsWith(":")) return null;
-    if (line.startsWith("data:")) {
-      let value = line.slice(5);
-      if (value.startsWith(" ")) value = value.slice(1);
-      pendingData.push(value);
-      return null;
-    }
-    return null;
-  };
+  let closed = false;
 
   const stream = new ReadableStream<Uint8Array>({
-    async pull(controller) {
-      controllerRef = controller;
-      if (failed || finished || cancelled) return;
-      try {
-        if (!reader) {
-          if (!upstream.body) invalidUpstream("missing SSE body");
-          reader = upstream.body.getReader();
+    start(controller) {
+      const cleanup = (): void => {
+        if (timer !== undefined) {
+          clearTimeout(timer);
+          timer = undefined;
         }
+        if (abortListener && options.signal) {
+          options.signal.removeEventListener("abort", abortListener);
+          abortListener = undefined;
+        }
+      };
+      const fail = (error: unknown): void => {
+        if (closed) return;
+        closed = true;
+        cleanup();
+        try {
+          controller.error(error);
+        } catch {
+          // already closed
+        }
+        void reader.cancel(error).catch(() => undefined);
+      };
+      if (options.timeoutMs !== undefined && options.timeoutMs > 0) {
+        timer = setTimeout(() => {
+          fail(failure("upstream_timeout", 504, "上游流超时 upstream stream timed out", { category: "upstream" }));
+        }, options.timeoutMs);
+      }
+      if (options.signal) {
+        abortListener = () => {
+          fail(failure("cancelled", 499, "请求已取消 request cancelled", { category: "cancelled" }));
+        };
+        if (options.signal.aborted) {
+          queueMicrotask(abortListener);
+        } else {
+          options.signal.addEventListener("abort", abortListener, { once: true });
+        }
+      }
+    },
+    async pull(controller) {
+      if (closed) return;
+      try {
         for (;;) {
-          if (options.signal?.aborted) {
-            fail(failure("cancelled", 499, "请求已取消 request cancelled", { category: "cancelled" }));
-            return;
-          }
           const { value, done } = await reader.read();
+          if (closed) return;
           if (done) {
-            const tail = decoder.decode();
-            if (tail.length > 0) buffer += tail;
-            const outputs: string[] = [];
-            if (buffer.length > 0) {
-              const result = processLine(buffer);
-              buffer = "";
-              if (result) outputs.push(result);
-            }
-            if (pendingData.length > 0) {
-              const payload = pendingData.join("\n");
-              pendingData = [];
-              const result = processPayload(payload);
-              if (result) outputs.push(result);
-            }
-            for (const output of outputs) enqueue(controller, `data: ${output}\n\n`);
-            const finalResponse = assembler.finish();
-            if (!finalResponse) invalidUpstream("empty final response");
-            if (!sawDone) {
-              enqueue(controller, "data: [DONE]\n\n");
-            }
-            finished = true;
-            cleanup();
+            const outputs = processor.end();
+            for (const output of outputs) controller.enqueue(encoder.encode(`data: ${output}\n\n`));
+            closed = true;
+            if (timer !== undefined) clearTimeout(timer);
+            if (abortListener && options.signal) options.signal.removeEventListener("abort", abortListener);
             controller.close();
             return;
           }
-          const text = value ? decoder.decode(value, { stream: true }) : "";
-          if (text.length > 0) {
-            buffer += text;
-            const outputs: string[] = [];
-            let newlineIndex = buffer.indexOf("\n");
-            while (newlineIndex >= 0) {
-              const line = buffer.slice(0, newlineIndex);
-              buffer = buffer.slice(newlineIndex + 1);
-              const result = processLine(line);
-              if (result) outputs.push(result);
-              if (sawDone) break;
-              newlineIndex = buffer.indexOf("\n");
-            }
-            if (sawDone) {
-              for (const output of outputs) enqueue(controller, `data: ${output}\n\n`);
-              const finalResponse = assembler.finish();
-              if (!finalResponse) invalidUpstream("empty final response");
-              enqueue(controller, "data: [DONE]\n\n");
-              finished = true;
-              cleanup();
-              void reader.cancel().catch(() => undefined);
-              controller.close();
+          if (value) {
+            const outputs = processor.pushBytes(value);
+            if (outputs.length > 0) {
+              for (const output of outputs) controller.enqueue(encoder.encode(`data: ${output}\n\n`));
+              if (processor.doneSeen) {
+                const tailOutputs = processor.end();
+                for (const output of tailOutputs) controller.enqueue(encoder.encode(`data: ${output}\n\n`));
+                closed = true;
+                if (timer !== undefined) clearTimeout(timer);
+                if (abortListener && options.signal) options.signal.removeEventListener("abort", abortListener);
+                controller.close();
+                void reader.cancel().catch(() => undefined);
+              }
               return;
             }
-            if (buffer.length > 0 && byteLength(buffer) + 1 > maxLineBytes) {
-              invalidUpstream("SSE line too large");
-            }
-            if (outputs.length > 0) {
-              for (const output of outputs) enqueue(controller, `data: ${output}\n\n`);
+            if (processor.doneSeen) {
+              const tailOutputs = processor.end();
+              for (const output of tailOutputs) controller.enqueue(encoder.encode(`data: ${output}\n\n`));
+              closed = true;
+              if (timer !== undefined) clearTimeout(timer);
+              if (abortListener && options.signal) options.signal.removeEventListener("abort", abortListener);
+              controller.close();
+              void reader.cancel().catch(() => undefined);
               return;
             }
           }
         }
       } catch (error) {
-        fail(error);
+        if (closed) return;
+        closed = true;
+        if (timer !== undefined) clearTimeout(timer);
+        if (abortListener && options.signal) options.signal.removeEventListener("abort", abortListener);
+        try {
+          controller.error(error);
+        } catch {
+          // already closed
+        }
+        void reader.cancel(error).catch(() => undefined);
       }
     },
     cancel(reason) {
-      cancelled = true;
-      cleanup();
-      if (reader) {
-        return reader.cancel(reason).catch(() => undefined);
-      }
-      if (upstream.body) {
-        return upstream.body.cancel(reason).catch(() => undefined);
-      }
-      return undefined;
+      closed = true;
+      if (timer !== undefined) clearTimeout(timer);
+      if (abortListener && options.signal) options.signal.removeEventListener("abort", abortListener);
+      return reader.cancel(reason).catch(() => undefined);
     },
   });
-
-  if (options.timeoutMs !== undefined && options.timeoutMs > 0) {
-    timer = setTimeout(() => {
-      fail(failure("upstream_timeout", 504, "上游流超时 upstream stream timed out"));
-    }, options.timeoutMs);
-  }
-  if (options.signal) {
-    abortListener = () => {
-      fail(failure("cancelled", 499, "请求已取消 request cancelled", { category: "cancelled" }));
-    };
-    if (options.signal.aborted) {
-      queueMicrotask(abortListener);
-    } else {
-      options.signal.addEventListener("abort", abortListener, { once: true });
-    }
-  }
 
   return new Response(stream, {
     status: 200,

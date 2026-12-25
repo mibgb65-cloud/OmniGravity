@@ -38,14 +38,15 @@ function isValidModelId(id: string): boolean {
   return MODEL_ID_PATTERN.test(id);
 }
 
-function isChatModel(id: string, entry: Record<string, unknown>, selected: boolean): boolean {
+function isChatModel(id: string, entry: Record<string, unknown>, _selected: boolean): boolean {
   if (entry.isInternal === true || entry.disabled === true) return false;
   if (id.includes("embedding") || id.includes("tts") || id.includes("-image")) return false;
-  if (id === "chat_completion" || id === "tab_complete" || id.startsWith("unknown-")) return false;
+  if (/(^|[-_])(unknown|alien|completion|complete)([-_]|$)/i.test(id)) return false;
+  if (id === "chat_completion" || id === "tab_complete") return false;
   if (id.startsWith("gemini-")) return true;
   if (id.startsWith("claude-")) return true;
   if (id.startsWith("gpt-oss-")) return true;
-  return selected;
+  return true;
 }
 
 function familyOf(id: string): string {
@@ -61,17 +62,17 @@ export function parseAvailableModels(raw: unknown, options: ParseCatalogOptions 
   const models = raw.models;
   const modelIds = Object.keys(models);
   if (modelIds.length > MAX_MODELS) invalid("too many models");
-  const entries: Record<string, Record<string, unknown>> = {};
+  const entries: Record<string, Record<string, unknown>> = Object.create(null);
   for (const id of modelIds) {
-    if (!isValidModelId(id)) invalid(`invalid model id: ${id}`);
+    if (!isValidModelId(id)) invalid(`invalid model id`);
     const value = models[id];
-    if (!isPlainObject(value)) invalid(`model entry is not an object: ${id}`);
+    if (!isPlainObject(value)) invalid(`model entry is not an object`);
     entries[id] = value;
   }
 
   const selectedOrder: string[] = [];
   const selectedSet = new Set<string>();
-  if (raw.agentModelSorts !== undefined) {
+    if (raw.agentModelSorts !== undefined) {
     if (!Array.isArray(raw.agentModelSorts)) invalid("agentModelSorts is not an array");
     if (raw.agentModelSorts.length > MAX_SORTS) invalid("too many agentModelSorts");
     for (const sort of raw.agentModelSorts) {
@@ -84,7 +85,7 @@ export function parseAvailableModels(raw: unknown, options: ParseCatalogOptions 
         if (group.modelIds.length > MAX_IDS_PER_GROUP) invalid("too many ids in group");
         for (const rawId of group.modelIds) {
           if (typeof rawId !== "string" || !isValidModelId(rawId)) invalid("invalid selector model id");
-          if (!Object.prototype.hasOwnProperty.call(entries, rawId)) invalid(`dangling selector reference: ${rawId}`);
+          if (!Object.prototype.hasOwnProperty.call(entries, rawId)) invalid(`dangling selector reference`);
           if (!selectedSet.has(rawId)) {
             selectedSet.add(rawId);
             selectedOrder.push(rawId);
@@ -105,7 +106,7 @@ export function parseAvailableModels(raw: unknown, options: ParseCatalogOptions 
     publishedSet.add(id);
   }
 
-  const routable: Record<string, RoutableModel> = {};
+  const routable: Record<string, RoutableModel> = Object.create(null);
   for (const id of modelIds) {
     const entry = entries[id];
     const family = familyOf(id);
@@ -205,9 +206,11 @@ export class CatalogStore {
     if (!catalog) {
       throw failure("catalog_unavailable", 404, "模型目录不可用 catalog unavailable");
     }
-    const models: Record<string, ModelEntry> = {};
+    const models: Record<string, ModelEntry> = Object.create(null);
     for (const published of catalog.published) {
-      const entry = catalog.routable[published.id];
+      const entry = Object.prototype.hasOwnProperty.call(catalog.routable, published.id)
+        ? catalog.routable[published.id]
+        : undefined;
       models[published.id] = {
         id: published.id,
         name: entry?.name ?? published.name,

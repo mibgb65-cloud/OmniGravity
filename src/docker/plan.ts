@@ -22,7 +22,7 @@ export function createDockerSmokePlan(options: DockerSmokePlanOptions = {}): Doc
       target: "/config",
     },
     runAsUid: 65532,
-    healthCheckUrl: options.healthCheckUrl ?? "http://127.0.0.1:8080/health",
+    healthCheckUrl: options.healthCheckUrl ?? "http://127.0.0.1:3425/magpie/healthcheck",
     steps: [
       { id: "load", description: "以非 root UID 65532 启动固定镜像并只读挂载插件，确认 OmniGravity 加载", expect: "日志出现 OmniGravity loaded" },
       { id: "health", description: "检查容器健康端点", expect: "HTTP 200 且 ok=true" },

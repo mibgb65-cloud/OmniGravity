@@ -55,15 +55,36 @@ function optionalText(value: unknown): string | undefined {
   return value;
 }
 
+const RFC3339_PATTERN =
+  /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2}):(\d{2})(?:\.(\d{1,9}))?(Z|([+-])(\d{2}):(\d{2}))$/;
+
 function parseResetTime(value: unknown): string | undefined {
   if (value === undefined || value === null) return undefined;
   if (typeof value !== "string" || value.length === 0 || CONTROL_CHARS.test(value)) invalid("invalid reset time");
+  const match = RFC3339_PATTERN.exec(value);
+  if (!match) invalid("invalid reset time");
+  const month = Number(match[2]);
+  const day = Number(match[3]);
+  const hour = Number(match[4]);
+  const minute = Number(match[5]);
+  const second = Number(match[6]);
+  if (month < 1 || month > 12 || day < 1 || day > 31 || hour > 23 || minute > 59 || second > 59) {
+    invalid("invalid reset time");
+  }
+  if (match[9]) {
+    const offsetHour = Number(match[10]);
+    const offsetMinute = Number(match[11]);
+    if (offsetHour > 23 || offsetMinute > 59) invalid("invalid reset time");
+  }
   const ms = Date.parse(value);
   if (!Number.isFinite(ms)) invalid("invalid reset time");
   return new Date(ms).toISOString();
 }
 
 export function parseQuotaSummary(raw: unknown, options: ParseQuotaOptions = {}): QuotaSnapshot {
+  if (options.now !== undefined && (typeof options.now !== "number" || !Number.isFinite(options.now))) {
+    invalid("invalid now");
+  }
   if (!isPlainObject(raw)) invalid("response is not an object");
   if (!Array.isArray(raw.groups)) invalid("groups missing");
   if (raw.groups.length > MAX_GROUPS) invalid("too many groups");
@@ -140,7 +161,7 @@ export function groupForModel(model: string, groups: QuotaGroup[]): string {
   const lower = model.toLowerCase();
   if (lower.includes("argon")) {
     const argonGroup = groups.find((group) => /argon/i.test(group.name));
-    if (argonGroup) return argonGroup.name;
+    return argonGroup ? argonGroup.name : "";
   }
   if (lower.startsWith("claude-") || lower.startsWith("gpt-oss-")) {
     const group = groups.find((candidate) => /claude|gpt/i.test(candidate.name));
@@ -202,8 +223,9 @@ export function toUsageResult(snapshot: QuotaSnapshot, context: UsageContext): U
       if (hasFraction) {
         const fraction = bucket.remainingFraction as number;
         used = (1 - fraction) * 100;
-        if (fraction === 0 && trustedResetAt(bucket, context.now) === null) {
-          aside = true;
+        if (fraction === 0) {
+          if (!groupModels || groupModels.length === 0) aside = true;
+          if (trustedResetAt(bucket, context.now) === null) aside = true;
         }
       }
       const window: UsageWindow = {
@@ -225,22 +247,34 @@ export function toUsageResult(snapshot: QuotaSnapshot, context: UsageContext): U
   };
 }
 
+function isValidSnapshot(snapshot: QuotaSnapshot | undefined): snapshot is QuotaSnapshot {
+  return Boolean(
+    snapshot &&
+      typeof snapshot.accountId === "string" &&
+      typeof snapshot.authVersion === "string" &&
+      typeof snapshot.fetchedAt === "number" &&
+      Number.isFinite(snapshot.fetchedAt) &&
+      Array.isArray(snapshot.groups),
+  );
+}
+
 export class QuotaStore {
   private readonly snapshots = new Map<string, QuotaSnapshot>();
 
   constructor(initial?: QuotaSnapshot[]) {
     for (const snapshot of initial ?? []) {
-      this.snapshots.set(snapshot.accountId, snapshot);
+      if (isValidSnapshot(snapshot)) this.snapshots.set(snapshot.accountId, snapshot);
     }
   }
 
   record(snapshot: QuotaSnapshot): void {
+    if (!isValidSnapshot(snapshot)) return;
     this.snapshots.set(snapshot.accountId, snapshot);
   }
 
   get(accountId: string, authVersion?: string): QuotaSnapshot | undefined {
     const snapshot = this.snapshots.get(accountId);
-    if (!snapshot) return undefined;
+    if (!isValidSnapshot(snapshot)) return undefined;
     if (authVersion !== undefined && snapshot.authVersion !== authVersion) return undefined;
     return snapshot;
   }

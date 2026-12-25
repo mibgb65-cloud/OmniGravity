@@ -138,7 +138,7 @@ function mapFinishReason(raw: unknown, hasToolCalls: boolean, model: string, fam
       break;
     }
     default:
-      invalid(`unknown finishReason ${raw}`);
+      invalid("unknown finishReason");
   }
   invalid("unknown finishReason");
 }
@@ -146,6 +146,7 @@ function mapFinishReason(raw: unknown, hasToolCalls: boolean, model: string, fam
 interface BuiltCall {
   call: Record<string, unknown>;
   info: ToolCallInput;
+  index: number;
 }
 
 interface AccumulatorState {
@@ -211,7 +212,7 @@ function processPart(state: AccumulatorState, part: unknown, delta: { text: stri
       ...(signature !== undefined ? { signature } : {}),
     };
     state.seenIds.add(id);
-    const built: BuiltCall = { call, info };
+    const built: BuiltCall = { call, info, index: state.calls.length };
     state.calls.push(built);
     delta.calls.push(built);
     return;
@@ -372,7 +373,7 @@ export function createResponseAssembler(options: ResponseAssemblerOptions): Resp
         usageInFrame = true;
       }
       if (newCalls.length > 0 && options.onToolCalls) {
-        options.onToolCalls(newCalls.map((item) => item.info));
+        // tool calls are remembered only after a successful terminal frame
       }
       const hasDelta = deltaText.length > 0 || newCalls.length > 0;
       const shouldEmitFinish = hasFinishInFrame && !finishEmitted;
@@ -381,7 +382,9 @@ export function createResponseAssembler(options: ResponseAssemblerOptions): Resp
       const delta: Record<string, unknown> = {};
       if (!emittedAny) delta.role = "assistant";
       if (deltaText.length > 0) delta.content = deltaText;
-      if (newCalls.length > 0) delta.tool_calls = newCalls.map((item) => item.call);
+      if (newCalls.length > 0) {
+        delta.tool_calls = newCalls.map((item) => ({ ...item.call, index: item.index }));
+      }
       emittedAny = true;
       const chunk: Record<string, unknown> = {
         id,
@@ -402,6 +405,9 @@ export function createResponseAssembler(options: ResponseAssemblerOptions): Resp
 
     finish(): ChatCompletionResponse {
       if (finishRaw === undefined || finishMapped === undefined) invalid("missing finishReason at EOF");
+      if (state.calls.length > 0 && options.onToolCalls) {
+        options.onToolCalls(state.calls.map((item) => item.info));
+      }
       const hasCalls = state.calls.length > 0;
       return {
         id: responseId ?? id,

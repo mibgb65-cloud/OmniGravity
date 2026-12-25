@@ -78,13 +78,13 @@ export function classifyUpstreamFailure(input: UpstreamFailureInput): UpstreamFa
     if (kind === "shared_project_rate_limit") {
       return { category: "rate_limit", code: "project_rate_limited", retryable: false };
     }
-    return { category: "rate_limit", code: "rate_limited", retryable: false };
+    return { category: "rate_limit", code: "upstream_rate_limited", retryable: false };
   }
   if (status >= 500) {
     return { category: "upstream", code: "upstream_unavailable", retryable: false };
   }
   if (kind === "rate_limit") {
-    return { category: "rate_limit", code: "rate_limited", retryable: false };
+    return { category: "rate_limit", code: "upstream_rate_limited", retryable: false };
   }
   return { category: "upstream", code: "upstream_error", retryable: false };
 }

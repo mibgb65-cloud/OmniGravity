@@ -1,5 +1,14 @@
 import type { ContainerHandle, DockerAdapter, DockerSmokeCheck, DockerSmokePlan, DockerSmokeReport } from "./types";
 
+function parseJson(text: string): Record<string, unknown> | undefined {
+  try {
+    const parsed = JSON.parse(text);
+    return parsed && typeof parsed === "object" && !Array.isArray(parsed) ? (parsed as Record<string, unknown>) : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
 export async function runDockerSmoke(plan: DockerSmokePlan, adapter: DockerAdapter): Promise<DockerSmokeReport> {
   const checks: DockerSmokeCheck[] = [];
   const externalTraffic: string[] = [];
@@ -33,37 +42,61 @@ export async function runDockerSmoke(plan: DockerSmokePlan, adapter: DockerAdapt
     const loadOk = /OmniGravity loaded/i.test(logs);
     checks.push({ name: "plugin-load", ok: loadOk });
 
-    const healthUrl = plan.healthCheckUrl ?? "http://127.0.0.1:8080/health";
-    const probe = await adapter.probeHttp(healthUrl);
-    const healthOk = probe.status === 200;
-    checks.push({ name: "health", ok: healthOk, detail: `HTTP ${probe.status}` });
+    const healthUrl = plan.healthCheckUrl ?? "http://127.0.0.1:3425/magpie/healthcheck";
+    const healthProbe = await adapter.probeHttp(healthUrl);
+    const healthBody = healthProbe.body ? parseJson(healthProbe.body) : undefined;
+    const healthOk = healthProbe.status === 200 && healthBody?.ok === true;
+    checks.push({ name: "health", ok: healthOk, detail: `HTTP ${healthProbe.status}` });
 
-    let body: Record<string, unknown> = {};
-    if (probe.body) {
-      try {
-        const parsed = JSON.parse(probe.body);
-        if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) body = parsed as Record<string, unknown>;
-      } catch {
-        body = {};
-      }
-    }
-    const models = Array.isArray(body.models) ? body.models : [];
-    const quota =
-      body.quota && typeof body.quota === "object" ? (body.quota as Record<string, unknown>) : undefined;
-    const choices = Array.isArray(body.choices) ? body.choices : [];
+    const loginResult = await container.exec(["magpie", "plugin", "login"]);
+    const loginBody = parseJson(loginResult.stdout);
+    const loginOk = loginResult.code === 0 && loginBody?.type === "success";
+    checks.push({ name: "login", ok: loginOk });
+
+    const modelsResult = await container.exec(["magpie", "plugin", "models"]);
+    const modelsBody = parseJson(modelsResult.stdout);
+    const models = Array.isArray(modelsBody?.models) ? modelsBody?.models : [];
+    const modelsOk = modelsResult.code === 0 && models.length > 0;
+    checks.push({ name: "models", ok: modelsOk });
+
+    const quotaResult = await container.exec(["magpie", "plugin", "quota"]);
+    const quotaBody = parseJson(quotaResult.stdout);
+    const quotaWindows = Array.isArray(quotaBody?.windows) ? quotaBody?.windows : [];
+    const quotaOk = quotaResult.code === 0 && quotaWindows.length > 0;
+    checks.push({ name: "quota", ok: quotaOk });
+
+    const jsonResult = await container.exec(["magpie", "plugin", "json"]);
+    const jsonBody = parseJson(jsonResult.stdout);
+    const jsonChoices = Array.isArray(jsonBody?.choices) ? jsonBody?.choices : [];
+    const jsonOk = jsonResult.code === 0 && jsonChoices.length > 0;
+    checks.push({ name: "json", ok: jsonOk });
+
+    const sseResult = await container.exec(["magpie", "plugin", "sse"]);
+    const sseOk =
+      sseResult.code === 0 &&
+      sseResult.stdout.includes("finish_reason") &&
+      sseResult.stdout.includes("[DONE]");
+    checks.push({ name: "sse", ok: sseOk });
+
+    const toolsResult = await container.exec(["magpie", "plugin", "tools"]);
+    const toolsBody = parseJson(toolsResult.stdout);
+    const toolsOk =
+      toolsResult.code === 0 &&
+      typeof toolsBody?.rounds === "number" &&
+      (toolsBody.rounds as number) >= 2 &&
+      Array.isArray(toolsBody?.tool_calls);
+    checks.push({ name: "tools", ok: toolsOk });
+
     const steps: DockerSmokeReport["steps"] = {
-      load: loadOk || body.plugin === "omnigravity",
-      health: healthOk && body.ok === true,
-      login: Boolean(body.plugin === "omnigravity" && (quota || models.length > 0)),
-      models: models.length > 0,
-      quota: Boolean(quota && Array.isArray(quota.windows) && quota.windows.length > 0),
-      json: choices.length > 0,
-      sse: body.sse === true,
-      toolsTwoRounds: body.tools === true,
+      load: loadOk,
+      health: healthOk,
+      login: loginOk,
+      models: modelsOk,
+      quota: quotaOk,
+      json: jsonOk,
+      sse: sseOk,
+      toolsTwoRounds: toolsOk,
     };
-    for (const [key, value] of Object.entries(steps)) {
-      checks.push({ name: `step-${key}`, ok: Boolean(value) });
-    }
     const ok = checks.every((check) => check.ok);
     try {
       await container.stop();
@@ -72,7 +105,7 @@ export async function runDockerSmoke(plan: DockerSmokePlan, adapter: DockerAdapt
       // cleanup is best-effort
     }
     return { ok, image: plan.image, digest, checks, steps, externalTraffic };
-  } catch (error) {
+  } catch {
     if (container) {
       try {
         await container.stop();
@@ -88,7 +121,7 @@ export async function runDockerSmoke(plan: DockerSmokePlan, adapter: DockerAdapt
       checks,
       steps: {},
       externalTraffic,
-      blocked: error instanceof Error ? error.message : String(error),
+      blocked: "隔离冒烟无法执行：镜像检查或容器操作失败 (smoke blocked)",
     };
   }
 }
