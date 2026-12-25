@@ -137,4 +137,4 @@ In Progress
 ## Git
 
 - 首个项目文件提交：`9ad9e54`（仅 Task Record，Status: Planned）。
-- 测试阶段提交：待提交后填写。
+- 测试阶段提交：`f8be1d4`（86 项契约测试、模拟宿主/上游、最小源码桩与项目配置）。
