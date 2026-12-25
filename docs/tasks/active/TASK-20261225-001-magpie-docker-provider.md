@@ -1,0 +1,119 @@
+# TASK-20261225-001: Magpie Docker Antigravity Provider 插件（OmniGravity）
+
+## Status
+
+Planned
+
+## Created
+
+2026-12-25 15:12
+
+## Request
+
+用户确认：Magpie 通过 Docker 部署在 VPS；要求独立项目，把本地 OmniProxy 的 Antigravity 逻辑移植为 Magpie Provider 插件，直接通过 HTTP 调用 Google Code Assist 内部接口，不走 agy CLI/TUI，不依赖本地电脑或 OmniProxy 中转。建议新项目 `E:\go\new\wails3-v\OmniGravity`，与 OmniProxy 同级，先确认路径及写权限，不可写时请求授权或让用户打开新项目，禁止回退到 OmniProxy 仓库内写入。原项目 `E:\go\new\wails3-v\OmniProxy` 仅作只读参考；遵循用户 AGENTS.md，新项目先建 Task Record 再改其他文件，简体中文、UTF-8 无 BOM。
+
+规格阶段先核对目标 Magpie 镜像标签或版本、Provider 插件接口（yetone/magpie）、OAuth 客户端合法可用性及无头 Docker 回调方式。Google 内部 API 不保证兼容，社区旧直连插件已提示停号风险。仅使用获授权的 OAuth 应用和账号，不提取客户端秘密，不冒充官方客户端、绕过访问限制或重放已开始输出的请求。授权不具备时明示阻塞，禁止暗换实现。敏感数据交受保护的凭据机制，不写入源码、日志或仓库，不迁移 Windows DPAPI 数据。
+
+参考 `internal/provider/antigravity`、`internal/application/gateway` 下 `google_rotation.go`、`google_quota.go`、`failover.go`、`family_variant.go` 和相关测试。行为验收：账号级模型发现、精确 ID 优先、确认的 Helium 带 4/不带 4 名称按账号目录兼容，不全局删 4、不猜别名；严格区分 tiered 与普通档位；Gemini、Argon、Claude/GPT 分组，未知不当零，0% 且重置在未来才预筛，多窗口取最晚耗尽重置；同池队列/等权均衡、套餐偏好、固定账号、明确限流冷却、避免和宿主双重轮转。实现原生插件认证刷新、模型与额度展示、JSON/SSE 推理及工具调用。先写模拟上游和宿主契约测试，再实现并独立审查。提供中文 Docker 安装、持久化、更新与回滚说明；本地可用时做隔离容器冒烟，不触碰生产 VPS、真实账号，不发布，不声称完成未经测试的联调。
+
+## Goal
+
+在独立仓库 `E:\go\new\wails3-v\OmniGravity` 中，按《OmniGravity｜Magpie Docker Provider 行为与验收规格》v2 的 86 项验收用例，先建立模拟上游与模拟 Magpie 宿主的契约测试，再实现 Magpie Provider 插件，使 VPS 上的 Magpie Docker 能在自身插件宿主内完成独立 OAuth 授权/刷新、账号级模型目录、分组额度展示、单一调度者路由、JSON/SSE 推理与工具续接，并给出中文 Docker 安装、持久化、更新与回滚说明。
+
+## Scope
+
+- 独立仓库与独立 Git 历史，不在 OmniProxy 或其工作树写入。
+- 目标宿主基线：`yetone/magpie v0.1.7582`（提交 `f602f1ed`），镜像测试基线 `ghcr.io/yetone/magpie:0.1.7582`。
+- Provider 插件 ID：`omnigravity`，Chat 接口使用 `@ai-sdk/openai-compatible`。
+- 模拟上游、模拟宿主契约测试覆盖规格 H/A/M/Q/R/P/D 共 86 项。
+- 真实 OAuth 应用与内部 API 许可未确认时，真实外联保持阻塞；测试只用模拟端点。
+
+## Non-goals
+
+- 不接触生产 VPS 或真实账号，不发布、推送、部署，不改动 Magpie/OmniProxy 仓库。
+- 不提取官方客户端 secret，不冒充官方客户端，不绕过访问限制，不重放已开始输出的请求。
+- 不调用 agy CLI/TUI，不退到 API Key、公共 Gemini 接口或个人电脑中转。
+- 不迁移 Windows DPAPI 数据，不移植桌面 UI、凭据迁移、提示混淆、签名跳过、自动开通和付费能力。
+- 不承诺图片、音视频、向量、其他协议及多实例共享调度。
+
+## Analysis
+
+### 已核对事实
+
+- 目标路径 `E:\go\new\wails3-v\OmniGravity` 原先不存在；父目录 `E:\go\new\wails3-v` 可写（已用探针确认）。用户已同意在该路径新建独立仓库并在那里提交。
+- 本机存在 Node v26.14.0、npm、Git、Go、Task、Docker CLI 29.2.1；Docker 引擎当前未运行（`dockerDesktopLinuxEngine` 管道不存在）；本机 PATH 无 Bun，但可通过 npm 安装 `bun@1.5.0` 运行测试。
+- Magpie v0.1.7582 插件契约（已核对源码）：
+  - 插件入口导出函数，宿主调用 `fn({ client, magpie }, options)`，返回 `{ config, auth, provider, ... }`。
+  - `config(cfg)` 写入 `cfg.provider[id]`，包含 `name`、`npm`、`api`、`models` 等。
+  - `auth.provider` 与 `provider.id` 一致；`auth.methods[]` 声明 OAuth 方法；`authorize(inputs, ctx)` 可返回 `{ url, instructions, method: "auto" | "code", callback, cancel? }`；`callback` 返回 `{ type: "success", ... }` 或 `{ type: "failed", error }`。
+  - `auth.refresh(auth, provider)` 返回需覆盖旧值的字段，抛错带 `signIn: "expired"` 表示永久失效；`auth.refreshLead` 控制提前刷新时间。
+  - `auth.usage(getAuth, info, options)` 返回 `{ plan, user, windows[], error?, signIn?, kind? }`，窗口 `used` 是已用百分比 0–100，`resetsAt` 可为 ISO 或毫秒。
+  - `auth.loader(getAuth, provider)` 返回 `{ apiKey, baseURL, fetch(url, init) }`，`fetch` 返回标准 `Response` 并保留取消信号。
+  - `provider.models(p, { auth, refresh, signal })` 返回账号级模型表。
+  - 宿主支持 `auto` 登录的回环地址回填：浏览器把打不开的回环地址交回 Magpie，宿主只转发到 `127.0.0.1` 的本次回环端口（`internal/provider/pluginsignin_paste.go`）。
+- OmniProxy 参考基线 `71a561cf`：`internal/provider/antigravity`、`internal/application/gateway` 的轮转、额度、家族变体、故障转移实现与测试仅作只读参考；规格明确 Helium 双拼写为新增验收，不沿用旧版唯一候选回退、客户端身份复用、提示改写。
+- 授权现状：无独立 OAuth 应用获批调用内部接口，真实直连与真实账号授权仍阻塞；测试只使用模拟 OAuth/身份/项目/模型/额度/生成端点，默认拒绝外网。
+- 凭据边界：Magpie 宿主 `plugin-auth.json` 可能以明文保存令牌字段，不能假定默认加密；插件只向宿主交付受保护凭据引用与非敏感元数据，长期令牌交受保护的 `SecretStore`，`SecretStore` 不可用、拒写或仅明文时失败关闭。
+
+### 规格落地约束
+
+- 规格 v2 共 86 项用例：H01–H06（6）、A01–A16（16）、M01–M15（15）、Q01–Q11（11）、R01–R15（15）、P01–P15（15）、D01–D08（8）。
+- 固定测试时钟 `T = 2026-12-25T00:00:00Z`；A/B/C/D 为不同模拟订阅身份，各有独立项目、凭据引用与授权版本。
+- 每个编号一项独立测试，分号列举输入按表驱动执行并重置状态。
+- 调度优先使用宿主路由；若目标宿主无法表达套餐偏好、固定账号、三次上限或错误重试等约束，必须报告不兼容并阻塞相应能力，不能双重轮转或悄悄降级。
+- 测试先于实现：首次运行失败必须来自行为缺失，而非导入错误、语法错误或依赖缺失。
+
+## Implementation Plan
+
+### 阶段 1：规格与测试（当前步骤）
+
+1. 建立 Task Record（本文件，Planned）并作为首个项目文件提交。
+2. 建立最小项目配置（`package.json`、`tsconfig.json`、`.gitignore`）和测试运行器（Bun test + TypeScript 类型检查）。
+3. 建立模拟上游、模拟 Magpie 宿主与隔离测试环境（默认拒绝外网）。
+4. 为 86 项规格用例逐一编写测试，测试标题以编号开头；只添加测试加载所需的最小源码桩（行为未实现，调用即报未实现或返回空占位）。
+5. 运行测试，确认每项失败原因来自行为缺失而非拼写/导入错误；记录结果并提交测试。
+
+### 阶段 2：实现
+
+按模块实现（暂定结构，可按需调整但不改变测试契约）：
+
+- `src/index.ts`：Magpie 插件入口、`config`、`auth`、`provider` 钩子组装。
+- `src/config.ts`、`src/runtime.ts`、`src/errors.ts`、`src/redact.ts`：配置、依赖注入、稳定错误码、脱敏。
+- `src/host/contract.ts`：宿主能力探测与不兼容项报告。
+- `src/auth/`：权限门、OAuth 回环授权/PKCE/回调校验、受保护凭据库、账号绑定与版本。
+- `src/models/`：`fetchAvailableModels` 解析、选择器/可路由表、精确名称、Helium 双拼写、tiered 与普通档位、家族档位顺序。
+- `src/quota/`：`retrieveUserQuotaSummary` 解析、分组映射、窗口展示、耗尽预筛、陈旧快照。
+- `src/routing/`：单一调度者、队列/均衡、套餐偏好、固定账号、冷却、Retry-After、错误分类、重试上限。
+- `src/inference/`：Chat 到 Code Assist 包封、JSON/SSE 响应、用量、工具调用与签名续接、输入校验与边界。
+- `src/docker/`：环境探测、隔离容器冒烟、重建恢复、故障诊断、回滚、镜像摘要变更决策。
+- 中文 Docker 安装、持久化、更新与回滚文档。
+
+### 阶段 3：验证与交付
+
+- 运行测试、类型检查与项目质量门；在 Docker 引擎可用时运行隔离容器冒烟，否则按 D07 记录阻塞。
+- 独立审查代码与测试；更新 Task Record 的实现结果与验证记录。
+- 真实 OAuth 授权与内部接口许可保持显式阻塞，不宣称完成真实联调。
+
+## Tests Plan（86 项映射）
+
+| 测试文件 | 规格编号 | 内容 |
+| --- | --- | --- |
+| `tests/h-host-contract.test.ts` | H01–H06 | 插件加载与独立 Provider ID、钩子契约与取消信号、宿主已选账号不重排、不兼容项阻塞、固定来源与重定向拒绝、秘密哨兵脱敏 |
+| `tests/a-auth-credentials.test.ts` | A01–A16 | 授权许可阻塞、回环 PKCE 授权、回填回调校验、重复/重放、取消/超时/替换/端口失败、成功落库与身份绑定、失败不半发布、并发刷新合并、迟到刷新丢弃、永久失效、临时失败、凭据库失败关闭、退出失效、云端重新授权、无独立应用许可阻塞 |
+| `tests/m-models.test.ts` | M01–M15 | 账号级目录刷新与隔离、选择器过滤、历史 Gemini 与第三方模型可路由性、目录上限校验、超时陈旧与空表、精确 ID 优先、Helium 双拼写兼容、不猜别名、普通与 tiered 分层、默认档位顺序、显式档位不支持、精确 ID 优先于 effort、限流换号后按新账号重解析 |
+| `tests/q-quota.test.ts` | Q01–Q11 | 额度窗口展示与 used=75、Argon 独立组、Claude/GPT 组、未知不当零、精度保留、0% 且未来重置预筛、不可信重置不阻断、多窗口取最晚、响应校验、陈旧快照与授权版本、自动询问限制 |
+| `tests/r-routing.test.ts` | R01–R15 | 队列、等权均衡、套餐偏好、固定账号、固定异常、重复与突变、池冷却 429、明确限流换号与冷却、Retry-After 解析与上限、最后真实 429、三次上限与禁用切换、错误分类不换号、已接受响应不重放、旧成功不清新冷却、配置不可用 |
+| `tests/p-inference.test.ts` | P01–P15 | JSON 包封、响应/思考/终止原因、用量、流式 SSE、无效上游响应、体积/数量上限、背压/断开/超时、工具选择映射、工具调用与 ID、工具续接与签名、无效续接、Claude OTHER、请求校验、工具结果文本化 |
+| `tests/d-delivery.test.ts` | D01–D08 | 首个文件 Task Record 与编码、测试先行与隔离、Docker 冒烟计划与执行、容器重建恢复、故障诊断与中文文档、回滚、环境不足记录、镜像摘要变更决策 |
+
+## Implementation Result
+
+待测试与实现阶段填写。
+
+## Verification
+
+待运行测试、类型检查与质量门后填写。
+
+## Git
+
+待提交后填写提交哈希。
