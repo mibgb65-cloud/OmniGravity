@@ -27,6 +27,7 @@ async function run(restart: boolean, previousB?: string, webImport = false) {
     env: {
       SystemRoot: process.env.SystemRoot, HOME: dir, USERPROFILE: dir, TEMP: dir, TMP: dir,
       XDG_CONFIG_HOME: dir, XDG_CACHE_HOME: dir, XDG_DATA_HOME: dir, BUN_INSTALL_AUTO: "disable",
+      OMNIGRAVITY_GEMINI_RELAY_PORT: "8080",
       ...(!webImport && { OMNIGRAVITY_MODE: "isolated-mock", OMNIGRAVITY_OFFLINE_KEY_FILE: key }),
     },
   });
@@ -84,6 +85,7 @@ async function run(restart: boolean, previousB?: string, webImport = false) {
       const list = await rpc("providers", {});
       const row = list.find((item: any) => item.id === provider);
       check(row?.importable, "宿主识别文件导入");
+      check(row.options?.some((o: any) => o.key === "geminiRelay" && !o.default), "宿主识别默认关闭的 Gemini 出口开关");
       check(row.icon?.startsWith("data:image/svg+xml,") && decodeURIComponent(row.icon).includes("<svg "), "内嵌图标");
       if (restart) check(row.accounts[0]?.accountId === "mock@example.test", "旧账号续期后显示邮箱");
       if (restart) {
@@ -95,6 +97,7 @@ async function run(restart: boolean, previousB?: string, webImport = false) {
           "只发布当前账号可见的编排型号");
         const request = { model: probeModel, messages: [{ role: "user", content: "hi" }], max_tokens: 16 };
         for (const caller of ["", "agy", "antigravity"]) {
+          await rpc("setProviderOptions", { options: { [provider]: { geminiRelay: !!caller } } });
           const headers = caller ? { "x-magpie-caller-agent": caller } : { "x-magpie-fallback": "1" };
           const payload = caller ? { ...request, metadata: {}, store: false, service_tier: "auto", stream: true } : request;
           const result = await rpc("fetch", {
@@ -104,6 +107,7 @@ async function run(restart: boolean, previousB?: string, webImport = false) {
           check(result.status === 200 && result.body.includes("probe-ok") &&
             (!caller || result.body.includes("[DONE]")), `模型测试与客户端：${caller || "Magpie"}`);
         }
+        await rpc("setProviderOptions", { options: {} });
         const routed = await rpc("fetch", {
           ...common, model: role, account: provider,
           body: Buffer.from(JSON.stringify({ ...request, model: role })).toString("base64"),
@@ -196,6 +200,9 @@ try {
       if (url === "https://cloudcode-pa.googleapis.com/v1internal:loadCodeAssist")
         return Response.json({cloudaicompanionProject:"mock-project"});
       const base = "https://daily-cloudcode-pa.googleapis.com/v1internal:";
+      // 只检查传输选项，不连接本地代理或真实上游。
+      if (init?.proxy !== (url === base + "streamGenerateContent?alt=sse" ? "http://127.0.0.1:8080" : undefined))
+        throw Error("Gemini 转发开关未生效或影响了其他请求");
       const model = "gemini-4-neon-high";
       const role = "gemini-pro-orchestrator-neon";
       if (url === base + "retrieveUserQuotaSummary") return Response.json({groups:[]});

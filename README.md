@@ -73,6 +73,16 @@ docker restart <container>
 
 `400 上游拒绝请求` 与本地白名单的 `403 caller_not_allowed` 不同。上游明确指出问题字段时，插件会返回 `thinkingConfig`、`contents` 等固定提示，不显示原始错误正文，也不会自动更换账号或重试。排查时先单测一个失败型号，记录状态码和提示即可。
 
+若提示「当前地区不支持此 Google API」，请核对 Magpie 部署环境的实际公网出口、账号所属地区与服务可用范围。仅凭该错误无法确定 Google 根据哪一项判定地区。调整思考参数或切换流式模式不能解决地区限制。
+
+### Gemini 专用出口（可选）
+
+在 Magpie 网页编辑 OmniGravity 供应商，在模型下方的「插件选项」中切换「Gemini 使用专用出口」并保存。默认关闭，保存后对所有 OmniGravity 账号的后续 Gemini 推理生效（含流式）。Claude、登录、刷新凭据、模型列表、额度查询和其他插件不使用此开关。
+
+启用前须在 Magpie 所在网络命名空间部署受信任的 HTTP CONNECT 转发，监听 IPv4 回环地址，目标限定为 `daily-cloudcode-pa.googleapis.com:443`。在插件宿主的本地环境变量 `OMNIGRAVITY_GEMINI_RELAY_PORT` 中仅设置监听端口（十进制 1–65535，不带前导零），然后重新启动宿主使环境变量生效。端口没有默认值，不要将实际部署配置提交到仓库。
+
+插件不提供节点服务，也不接受客户端指定代理或密钥。开启后若端口缺失或无效，Gemini 推理返回 `503 relay_unavailable`；转发失败时插件不会自动直连重试。关闭开关并保存即可恢复原路径。
+
 ## 验证
 
 ```sh

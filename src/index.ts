@@ -65,6 +65,7 @@ export interface MagpiePluginInput {
 const DEFAULT_CATALOG_TIMEOUT_MS = 15_000;
 const DEFAULT_QUOTA_TIMEOUT_MS = 15_000;
 const DEFAULT_REQUEST_TIMEOUT_MS = 120_000;
+const GEMINI_RELAY_OPTION = "geminiRelay";
 const SIGNATURE_TTL_MS = 60 * 60 * 1000;
 const MAX_RESPONSE_BYTES = 8 * 1024 * 1024;
 
@@ -334,6 +335,11 @@ function isAccountLimit(text: string): boolean {
 function invalidRequestHint(text: string): string {
   try {
     const error = JSON.parse(text)?.error;
+    // 地区限制也返回 400。只匹配 Google 的明确提示，不能从状态码推断是账号或出口 IP 的问题。
+    if (typeof error?.message === "string" &&
+        /^User location is not supported for the API\b/i.test(error.message)) {
+      return "当前地区不支持此 Google API，请核对网络出口和账号地区";
+    }
     const fields: string[] = [];
     if (typeof error?.message === "string") fields.push(error.message);
     if (Array.isArray(error?.details)) {
@@ -431,6 +437,10 @@ export const OmniGravityPlugin = async (input: MagpiePluginInput = {}, options?:
   const imported = !input.runtime && !offline && importedRuntime(input);
   const runtime = resolveRuntime(input.runtime ?? (offline || imported || {}));
   const allowedCallers = parseAllowedCallers(process.env.OMNIGRAVITY_ALLOWED_CALLERS);
+  // 部署只提供本机端口，不接受任意代理 URL、客户端指定的地址或凭据。
+  const port = process.env.OMNIGRAVITY_GEMINI_RELAY_PORT;
+  const geminiRelay = port && /^[1-9][0-9]{0,4}$/.test(port) && Number(port) <= 65535
+    ? `http://127.0.0.1:${port}` : undefined;
   const sessions = new HostSessions();
   let configError: PluginError | undefined;
   let settings: PluginSettings = {};
@@ -1254,10 +1264,18 @@ export const OmniGravityPlugin = async (input: MagpiePluginInput = {}, options?:
       const requestTimeoutMs = settings.requestTimeoutMs ?? DEFAULT_REQUEST_TIMEOUT_MS;
       let upstream: Response;
       try {
+        // 宿主会复用 loader。每次发起推理时读取已保存的开关，不能修改共享 transport 或全局代理。
+        const option = input.magpie?.option;
+        const useRelay = resolved.family === "gemini" && typeof option === "function" &&
+          option(PROVIDER_ID, GEMINI_RELAY_OPTION) === true;
+        if (useRelay && !geminiRelay) {
+          return errorResponse(503, "relay_unavailable", "Gemini 专用转发端口未配置或无效");
+        }
         upstream = await transportWithDeadline(
           runtime,
           built.endpoint,
           {
+            ...(useRelay ? { proxy: geminiRelay } : {}),
             method: "POST",
             headers: {
               authorization: `Bearer ${secret.accessToken}`,
@@ -1337,6 +1355,12 @@ export const OmniGravityPlugin = async (input: MagpiePluginInput = {}, options?:
     "chat.headers": sessions.headers,
     auth: {
       provider: PROVIDER_ID,
+      options: [{
+        key: GEMINI_RELAY_OPTION,
+        label: "Gemini 使用专用出口",
+        description: "仅转发 OmniGravity 的 Gemini 推理请求。需已部署本地专用转发，连接失败时不会自动改为直连。",
+        default: false,
+      }],
       // 邮箱可能变更或被重新分配；新旧格式都按 Google 主体合并。
       same: (a, b) => typeof a?.subject === "string" && a.subject.length > 0 && a.subject === b?.subject,
       methods: [

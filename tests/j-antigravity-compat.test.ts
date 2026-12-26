@@ -355,6 +355,7 @@ test("J09 上游 400 仅返回安全的字段分类，不重试、不回显原�
     ["Invalid value at 'request.contents[0].parts'", "contents"],
     ["Request is not valid for this model.", "invalid request"],
     ["Request contains an invalid argument.", "invalid request"],
+    ["Invalid value at 'request.location'.", "invalid request"],
   ]) {
     host.upstream.setGenerateHandler("A", () => jsonResponse({
       error: { status: "INVALID_ARGUMENT", message: `${message} private-sentinel` },
@@ -377,4 +378,108 @@ test("J09 上游 400 仅返回安全的字段分类，不重试、不回显原�
   const details = await detailed.text();
   expect(details).toContain("thinkingConfig");
   expect(details).not.toContain("private-sentinel");
+});
+
+test("J10 Google 地区限制在普通和流式请求中均明确提示，不重试、不泄露原文", async () => {
+  const host = await createFakeHost({ accounts: [accountSeed("A")], runtime: { antigravityCompat: true } });
+  const model = "gemini-4-neon-high";
+  host.upstream.setModelsResponse("A", availableModelsRaw([model]));
+  for (const stream of [false, true]) {
+    // 流式端点在开始推流前也可能返回标为 text/event-stream 的 JSON 错误。
+    host.upstream.setGenerateHandler("A", () => jsonResponse({
+      error: {
+        code: 400, status: "FAILED_PRECONDITION", message: "User location is not supported for the API use.",
+        details: [{ description: "private-sentinel" }],
+      },
+    }, 400, { "content-type": stream ? "text/event-stream" : "application/json" }));
+    const response = await host.chat("A", { model, stream, messages: [{ role: "user", content: "hi" }] });
+    expect(response.status).toBe(400);
+    const text = await response.text();
+    expect(text).toContain("当前地区不支持");
+    expect(text).not.toContain("private-sentinel");
+    expect(text).not.toContain("invalid request");
+  }
+  expect(host.upstream.generateCalls).toHaveLength(2);
+});
+
+async function relayHost(port?: string) {
+  const saved = process.env.OMNIGRAVITY_GEMINI_RELAY_PORT;
+  try {
+    if (port === undefined) delete process.env.OMNIGRAVITY_GEMINI_RELAY_PORT;
+    else process.env.OMNIGRAVITY_GEMINI_RELAY_PORT = port;
+    return await createFakeHost({ accounts: [accountSeed("A")], runtime: { antigravityCompat: true } });
+  } finally {
+    if (saved === undefined) delete process.env.OMNIGRAVITY_GEMINI_RELAY_PORT;
+    else process.env.OMNIGRAVITY_GEMINI_RELAY_PORT = saved;
+  }
+}
+
+test("J11 网页开关只改变 Gemini 推理出口，复用 loader 也读取最新选项", async () => {
+  const host = await relayHost("8080");
+  const gemini = "gemini-4-neon-high";
+  const claude = "claude-opus-5-5-high";
+  host.upstream.setModelsResponse("A", availableModelsRaw([gemini, claude]));
+  const paths: string[] = [];
+  host.upstream.addTransportFault((url, init) => {
+    if (init && "proxy" in init) {
+      expect(init.proxy).toBe("http://127.0.0.1:8080");
+      paths.push(new URL(url).pathname);
+    }
+    return false;
+  }, new Error("unexpected transport"));
+  const loader = await host.loader("A");
+  const chat = (model: string, stream = false) => host.runInAccount("A", async () => {
+    const response = await loader.fetch(`${loader.baseURL}/chat/completions`, {
+      method: "POST", body: JSON.stringify({ model, stream, messages: [{ role: "user", content: "hi" }] }),
+    });
+    await response.text();
+    expect(response.status).toBe(200);
+  });
+  await chat(gemini);
+  expect(paths).toEqual([]);
+  host.providerOptions.geminiRelay = true;
+  await host.models("A", { refresh: true });
+  await host.usage("A");
+  await chat(claude);
+  await chat(gemini);
+  await chat(gemini, true);
+  host.providerOptions.geminiRelay = false;
+  await chat(gemini);
+  expect(paths).toEqual(["/v1internal:generateContent", "/v1internal:streamGenerateContent"]);
+});
+
+test("J12 专用转发断开不回退直连，也不泄露网络错误", async () => {
+  const host = await relayHost("65535");
+  host.providerOptions.geminiRelay = true;
+  const model = "gemini-4-neon-high";
+  host.upstream.setModelsResponse("A", availableModelsRaw([model]));
+  let attempts = 0;
+  host.upstream.addTransportFault((url, init) => {
+    if (!url.endsWith(":generateContent")) return false;
+    attempts++;
+    return !!init && "proxy" in init;
+  }, new Error("private-sentinel"));
+  const response = await host.chat("A", { model, messages: [{ role: "user", content: "hi" }] });
+  expect(response.status).toBe(502);
+  expect(await response.text()).not.toContain("private-sentinel");
+  expect(attempts).toBe(1);
+});
+
+test("J13 转发端口缺失或不合法只拒绝已开启分流的 Gemini，错误不回显配置", async () => {
+  const gemini = "gemini-4-neon-high", claude = "claude-opus-5-5-high";
+  const messages = [{ role: "user", content: "hi" }];
+  for (const port of [undefined, "", "0", "080", "65536", "-1", "1e3", "80\n", "80@private-sentinel"]) {
+    const host = await relayHost(port);
+    host.upstream.setModelsResponse("A", availableModelsRaw([gemini, claude]));
+    host.providerOptions.geminiRelay = true;
+    const response = await host.chat("A", { model: gemini, messages });
+    expect(response.status).toBe(503);
+    const text = await response.text();
+    expect(text).toContain("relay_unavailable");
+    expect(text).not.toContain("private-sentinel");
+    expect(host.upstream.generateCalls).toHaveLength(0);
+    expect((await host.chat("A", { model: claude, messages })).status).toBe(200);
+    host.providerOptions.geminiRelay = false;
+    expect((await host.chat("A", { model: gemini, messages })).status).toBe(200);
+  }
 });

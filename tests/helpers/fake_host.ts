@@ -380,7 +380,7 @@ export class FakeMagpieHost {
     return Object.fromEntries(Array.from(this.authFile.entries()).map(([key, value]) => [key, structuredClone(value)]));
   }
 
-  private async runInAccount<T>(accountId: string, fn: () => Promise<T> | T): Promise<T> {
+  async runInAccount<T>(accountId: string, fn: () => Promise<T> | T): Promise<T> {
     return this.scope.run({ provider: PROVIDER_ID, key: accountId }, fn);
   }
 
