@@ -3518,6 +3518,7 @@ function transformUpstreamToChatSse(upstream, options) {
 var DEFAULT_CATALOG_TIMEOUT_MS = 15000;
 var DEFAULT_QUOTA_TIMEOUT_MS = 15000;
 var DEFAULT_REQUEST_TIMEOUT_MS = 120000;
+var GEMINI_RELAY_OPTION = "geminiRelay";
 var SIGNATURE_TTL_MS = 60 * 60 * 1000;
 var MAX_RESPONSE_BYTES = 8 * 1024 * 1024;
 function authAccountId(auth) {
@@ -3752,6 +3753,9 @@ function isAccountLimit(text) {
 function invalidRequestHint(text) {
   try {
     const error = JSON.parse(text)?.error;
+    if (typeof error?.message === "string" && /^User location is not supported for the API\b/i.test(error.message)) {
+      return "\u5F53\u524D\u5730\u533A\u4E0D\u652F\u6301\u6B64 Google API\uFF0C\u8BF7\u6838\u5BF9\u7F51\u7EDC\u51FA\u53E3\u548C\u8D26\u53F7\u5730\u533A";
+    }
     const fields = [];
     if (typeof error?.message === "string")
       fields.push(error.message);
@@ -3839,6 +3843,8 @@ var OmniGravityPlugin = async (input = {}, options) => {
   const imported = !input.runtime && !offline && importedRuntime(input);
   const runtime = resolveRuntime(input.runtime ?? (offline || imported || {}));
   const allowedCallers = parseAllowedCallers(process.env.OMNIGRAVITY_ALLOWED_CALLERS);
+  const port = process.env.OMNIGRAVITY_GEMINI_RELAY_PORT;
+  const geminiRelay = port && /^[1-9][0-9]{0,4}$/.test(port) && Number(port) <= 65535 ? `http://127.0.0.1:${port}` : undefined;
   const sessions = new HostSessions;
   let configError;
   let settings = {};
@@ -4509,7 +4515,13 @@ var OmniGravityPlugin = async (input = {}, options) => {
       const requestTimeoutMs = settings.requestTimeoutMs ?? DEFAULT_REQUEST_TIMEOUT_MS;
       let upstream;
       try {
+        const option = input.magpie?.option;
+        const useRelay = resolved.family === "gemini" && typeof option === "function" && option(PROVIDER_ID, GEMINI_RELAY_OPTION) === true;
+        if (useRelay && !geminiRelay) {
+          return errorResponse(503, "relay_unavailable", "Gemini \u4E13\u7528\u8F6C\u53D1\u7AEF\u53E3\u672A\u914D\u7F6E\u6216\u65E0\u6548");
+        }
         upstream = await transportWithDeadline(runtime, built.endpoint, {
+          ...useRelay ? { proxy: geminiRelay } : {},
           method: "POST",
           headers: {
             authorization: `Bearer ${secret.accessToken}`,
@@ -4585,6 +4597,12 @@ var OmniGravityPlugin = async (input = {}, options) => {
     "chat.headers": sessions.headers,
     auth: {
       provider: PROVIDER_ID,
+      options: [{
+        key: GEMINI_RELAY_OPTION,
+        label: "Gemini \u4F7F\u7528\u4E13\u7528\u51FA\u53E3",
+        description: "\u4EC5\u8F6C\u53D1 OmniGravity \u7684 Gemini \u63A8\u7406\u8BF7\u6C42\u3002\u9700\u5DF2\u90E8\u7F72\u672C\u5730\u4E13\u7528\u8F6C\u53D1\uFF0C\u8FDE\u63A5\u5931\u8D25\u65F6\u4E0D\u4F1A\u81EA\u52A8\u6539\u4E3A\u76F4\u8FDE\u3002",
+        default: false
+      }],
       same: (a, b) => typeof a?.subject === "string" && a.subject.length > 0 && a.subject === b?.subject,
       methods: [
         {
