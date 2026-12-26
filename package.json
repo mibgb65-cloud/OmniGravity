@@ -1,0 +1,14 @@
+{
+  "name": "omnigravity",
+  "version": "0.1.4",
+  "private": true,
+  "type": "module",
+  "description": "Magpie provider plugin for Google Code Assist (OmniGravity)",
+  "magpie": {
+    "icon": "data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64' width='64' height='64'%3E%3Cdefs%3E%3ClinearGradient id='planet' x1='0' y1='0' x2='.7' y2='1'%3E%3Cstop stop-color='%2352e9ff'/%3E%3Cstop offset='.5' stop-color='%235675ff'/%3E%3Cstop offset='1' stop-color='%23963dec'/%3E%3C/linearGradient%3E%3C/defs%3E%3Cg transform='rotate(-32 32 33)'%3E%3Cellipse cx='32' cy='33' rx='33' ry='10' fill='none' stroke='%238580ff' stroke-width='4'/%3E%3Ccircle cx='32' cy='33' r='23' fill='url(%23planet)'/%3E%3Cpath d='M-1 33a33 10 0 0 0 66 0' fill='none' stroke='%23a6eaff' stroke-width='4'/%3E%3C/g%3E%3Cpath fill='white' d='M24 16q1 8 9 9-8 1-9 9-1-8-9-9 8-1 9-9'/%3E%3C/svg%3E"
+  },
+  "main": "index.js",
+  "exports": {
+    ".": "./index.js"
+  }
+}
