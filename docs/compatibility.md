@@ -5,7 +5,7 @@
 ## 入口和账号
 
 - `internal/plugin/host.js:1991–2118`：目录按 `exports["./server"]`、main 等候选加载；本插件使用 main/default 函数。`fn(input, p.options)` 的 `magpie.account(id)` 是当前作用域槽；不存在官方 `input.runtime` 或 `hostCapabilities`。`config` 写 `provider.omnigravity`，`npm` 为 `@ai-sdk/openai-compatible`。API 占位域名不代表真实服务，loader 只使用固定传输，不跟随生成重定向。原生模拟路径要求真实客户端接口、隔离环境、独立密钥且没有插件自设 routing；测试能力声明只在测试注入。
-- `1706–1859、3913–4052`：首槽为 provider ID，后续为 `provider#随机后缀`。无 prompts 时 `authorize(undefined, {signal, account?})`，`again` 可提供原账号。返回 `method:auto` 后，宿主执行 `callback(undefined,{signal})`；返回 `type:success`、`refresh`、绝对毫秒 `expires` 和额外元数据。`accountId` 用稳定主体，`settle` 合并同主体。回调前复核目标槽，重登验证主体。`auth.set` 在 1885 即写入且可能返回无变化的成功，不能用来试写；`auth.get` 不是当前身份查询。
+- `1706–1859、3913–4052`：首槽为 provider ID，后续为 `provider#随机后缀`。无 prompts 时 `authorize(undefined, {signal, account?})`，`again` 可提供原账号。返回 `method:auto` 后，宿主执行 `callback(undefined,{signal})`；隔离模拟登录返回 `type:success`、`refresh`、绝对毫秒 `expires` 和额外元数据。真实导入走 `auth.import`。从 0.1.2 起，导入记录省略 `accountId` 以便 `whoOf` 显示已验证的 `email`，`uid` 和 `auth.same` 使用稳定主体。宿主合并时保留已有 `accountId`，所以旧记录在成功续期时才清除数字标签。`auth.set` 在 1885 即写入且可能返回无变化的成功，不能用来试写；`auth.get` 不是当前身份查询。
 - `4277–4371、4451–4603`：`refreshLead` 单位毫秒，默认允许后台保活；本插件提前五分钟。宿主请求与保活共享续期，`auth.refresh(副本, provider)` 在账号作用域和可重入续期锁内执行。`client.auth.lock({path:{id}}, fn)` 给最新账号副本，不是通用账号写锁。刷新前后检查槽、主体、项目、版本、引用与修订；`refresh` 放随机修订号，真正的令牌在封套内。宿主最终用 `changed` 比较 refresh/access，账号消失或被替换就丢弃结果。临时错误与须重登的 `signIn:expired` 分开。测试旧引用路径的 CAS 由存储实现比较整条快照，不是插件进程锁；原生路径没有第二次凭据落库。
 - **边界**：`auto` 登录的宿主 `setAuth` 与 `settle` 不是一个事务；`parallel` 的原子落槽只适用于 `method:code` 加 `account:new` 等条件。两个并发首次登录仍可能选中同一空槽，或写后进程在合并前崩溃。不得并行登录、跨实例共享卷或将锁当成全局事务。严格跨进程保证需上游为 auto 提供原子分槽和合并或条件保存。不能用 auth 文件快照覆盖其他并发账号。备份和 `.bak` 可能保留历史密文，退出不是远端撤权或安全擦除。
 

@@ -12,7 +12,7 @@ import { importedRuntime, waitForFileImport } from "./host/imported";
 import { HostSessions } from "./host/sessions";
 import { startLoopbackAuthorization, refreshOAuthToken, planForTier } from "./auth/oauth";
 import type { ExistingAuthorization } from "./auth/oauth";
-import { importAuthorization, parseImportEntries } from "./auth/import";
+import { importAuthorization, isAccountEmail, parseImportEntries } from "./auth/import";
 import { REQUIRED_SCOPES } from "./auth/permissions";
 import { CatalogStore } from "./models/catalog";
 import { resolveModelForAccount } from "./models/naming";
@@ -100,6 +100,7 @@ async function checkHostAuthCurrent(client: MagpieClient | undefined, auth: Auth
   if (
     current.subject !== auth.subject ||
     current.project !== auth.project || current.accountId !== auth.accountId ||
+    current.uid !== auth.uid || current.email !== auth.email ||
     current.revision !== auth.revision || current.envelope !== auth.envelope ||
     current.refresh !== auth.refresh || current.expires !== auth.expires ||
     current.authVersion !== auth.authVersion ||
@@ -563,8 +564,12 @@ export const OmniGravityPlugin = async (input: MagpiePluginInput = {}, options?:
 
   const validateSecretForAuth = (secret: SecretRecord, auth: AuthRecord, checkExpiry: boolean): void => {
     const version = authVersionOf(auth);
+    const emailLabel = auth.accountId === undefined && auth.uid === auth.subject &&
+      isAccountEmail(secret.email) && secret.email === auth.email;
     if (auth.envelope !== undefined && (secret.revision !== auth.revision || auth.refresh !== auth.revision ||
-        !auth.revision || secret.expiresAt !== auth.expires || auth.accountId !== auth.subject)) {
+        !auth.revision || secret.expiresAt !== auth.expires ||
+        (auth.uid !== undefined && auth.uid !== auth.subject) ||
+        (auth.accountId !== auth.subject && !emailLabel))) {
       throw failure("auth_binding_mismatch", 401, "凭据与宿主修订号不匹配");
     }
     if (typeof secret.subject !== "string" || secret.subject.length === 0 || secret.subject !== auth.subject) {
@@ -762,7 +767,7 @@ export const OmniGravityPlugin = async (input: MagpiePluginInput = {}, options?:
         refreshToken: token.refreshToken ?? secret.refreshToken,
         expiresAt: token.expiresAt,
         ...(typeof auth.subject === "string" ? { subject: auth.subject } : {}),
-        ...(typeof auth.email === "string" ? { email: auth.email } : {}),
+        ...(!imported && typeof auth.email === "string" ? { email: auth.email } : {}),
         ...(typeof auth.project === "string" ? { project: auth.project } : {}),
       };
       // 续期锁可重入。先重新确认槽及当前身份，宿主随后还会比较 refresh 修订号。
@@ -770,7 +775,10 @@ export const OmniGravityPlugin = async (input: MagpiePluginInput = {}, options?:
       if (auth.envelope !== undefined && store instanceof CredentialEnvelope) {
         const sealed = await store.seal(auth.credentialRef, updatedSecret);
         if (await checkHostAuthCurrent(input.client, auth) !== "ok") return undefined;
-        return { ...sealed, expires: token.expiresAt };
+        // 旧记录在宿主的续期锁内随新封套一同迁移，不在读取模型时另行覆盖账号文件。
+        const label = imported && isAccountEmail(secret.email)
+          ? { accountId: undefined, uid: auth.subject, email: secret.email } : {};
+        return { ...sealed, expires: token.expiresAt, ...label };
       }
       if (!await vault.updateIfVersion(auth.credentialRef, version, updatedSecret, secret)) return undefined;
       return { expires: token.expiresAt };
@@ -910,10 +918,6 @@ export const OmniGravityPlugin = async (input: MagpiePluginInput = {}, options?:
               runtime,
               raw,
               signal: ctx?.signal,
-              resolveExisting: (subject) => {
-                const known = subjectGenerations.get(subject);
-                return known ? { ...known } : undefined;
-              },
             }),
           );
         } catch (error) {
@@ -1299,6 +1303,8 @@ export const OmniGravityPlugin = async (input: MagpiePluginInput = {}, options?:
     "chat.headers": sessions.headers,
     auth: {
       provider: PROVIDER_ID,
+      // 邮箱可能变更或被重新分配；新旧格式都按 Google 主体合并。
+      same: (a, b) => typeof a?.subject === "string" && a.subject.length > 0 && a.subject === b?.subject,
       methods: [
         {
           type: "oauth",

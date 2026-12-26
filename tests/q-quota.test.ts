@@ -110,15 +110,14 @@ test("Q01 exposes plan, groups, windows, used=75, RFC3339 reset and applicable m
   expect(usage.plan).toBe("Ultra 20x");
   expect(usage.user).toBe("a@example.test");
   expect(usage.windows?.length).toBe(2);
-  const fiveHour = usage.windows!.find((window) => window.name.includes("5 hours"))!;
+  const fiveHour = usage.windows!.find((window) => window.name === "Gemini · 5h")!;
   expect(fiveHour).toBeDefined();
   expect(fiveHour.used).toBe(75);
   expect(fiveHour.used).not.toBe(25);
   expect(fiveHour.resetsAt).toBe(new Date(T + 2 * HOUR).toISOString());
   expect(fiveHour.resetsAt).toMatch(/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d+)?Z$/);
-  expect(fiveHour.name).toContain("Gemini Models");
   expect(fiveHour.models).toEqual(["gemini-helium-high"]);
-  const week = usage.windows!.find((window) => window.name.includes("Week"))!;
+  const week = usage.windows!.find((window) => window.name === "Gemini · 7d")!;
   expect(week.resetsAt).toBe(new Date(T + 5 * DAY).toISOString());
 
   const host = await createFakeHost();
@@ -136,10 +135,51 @@ test("Q01 exposes plan, groups, windows, used=75, RFC3339 reset and applicable m
   host.upstream.setQuotaResponse("A", quotaSummaryRaw(groups));
   const live = await host.usage("A");
   expect(live.plan?.length ?? 0).toBeGreaterThan(0);
-  const liveWeek = live.windows?.find((window) => window.name.includes("Week"))!;
+  const liveWeek = live.windows?.find((window) => window.name === "Gemini · 7d")!;
   expect(liveWeek.resetsAt).toBe(new Date(T + 5 * DAY).toISOString());
   expect(liveWeek.resetsAt).not.toBe(new Date(T + 9 * DAY).toISOString());
   expect(host.upstream.quotaCalls.length).toBe(1);
+});
+
+test("额度行按模型组短周期优先，保留重置时间、用量和路由范围，不重复展示模型清单", () => {
+  const groups = ["Gemini Models", "Claude and GPT Models"].map((name, i) => rawGroup(name, [
+    rawBucket(`week-${i}`, 0.968, T + 4 * DAY, { displayName: "Weekly Limit Remaining", window: "weekly" }),
+    rawBucket(`five-${i}`, 1, T + HOUR, { displayName: "Five Hour Limit Remaining", window: "5h" }),
+  ], "Models within this group: A, B, C"));
+  const snapshot = parseSnapshot(groups);
+  const modelsByGroup = { "Gemini Models": ["gemini-helium-high"], "Claude and GPT Models": ["claude-opus-4"] };
+  const { windows } = toUsageResult(snapshot, { now: T, modelsByGroup });
+  expect(windows!.map(w => w.name)).toEqual(["Gemini · 5h", "Gemini · 7d", "Claude/GPT · 5h", "Claude/GPT · 7d"]);
+  expect(windows!.every(w => !w.display && !w.pool && !w.aside)).toBe(true);
+  expect(windows![0].used).toBe(0);
+  expect(windows![1].used).toBeCloseTo(3.2);
+  expect(windows![1].resetsAt).toBe(new Date(T + 4 * DAY).toISOString());
+  expect(windows![1].models).toEqual(modelsByGroup["Gemini Models"]);
+  expect(windows![2].models).toEqual(modelsByGroup["Claude and GPT Models"]);
+  expect(snapshot.groups[0].buckets[0].name).toBe("Weekly Limit Remaining");
+});
+
+test("自定义窗口及非模型清单说明不丢失", () => {
+  const snapshot = parseSnapshot([rawGroup("Gemini 4 Argon", [
+    rawBucket("special", 0.5, T + HOUR, { displayName: "Bonus", window: "5h" }),
+  ], "Workspace only")]);
+  expect(toUsageResult(snapshot, { now: T }).windows![0]).toMatchObject({
+    name: "Gemini 4 Argon · Bonus", display: "Workspace only", used: 50, aside: true,
+  });
+});
+
+test("同周期或模型组缩写重名时仍可区分窗口", () => {
+  const snapshot = parseSnapshot([
+    rawGroup("Gemini Models", [
+      rawBucket("a", 0.5, T + HOUR, { displayName: "5 hours" }),
+      rawBucket("b", 0.2, T + HOUR, { displayName: "Five Hour Limit Remaining" }),
+    ]),
+    rawGroup("Gemini", [rawBucket("c", 0.75, T + HOUR, { displayName: "5 hours" })]),
+  ]);
+  const usage = toUsageResult(snapshot, { now: T });
+  expect(usage.windows!.map(w => w.name)).toEqual([
+    "Gemini Models · 5 hours", "Gemini Models · Five Hour Limit Remaining", "Gemini · 5h",
+  ]);
 });
 
 test("Q02 maps Argon to its independent group before Gemini and keeps Helium unaffected when the reverse group is exhausted", () => {
@@ -202,10 +242,8 @@ test("Q04 treats unknown groups, description-only, empty groups and missing frac
   for (const window of usage.windows ?? []) {
     expect(window.used === 0 || window.used === 100).toBe(false);
   }
-  const geminiWindow = (usage.windows ?? []).find((window) => window.name.includes("Gemini Models") || window.name.includes("missing"));
-  if (geminiWindow) {
-    expect(geminiWindow.used == null).toBe(true);
-  }
+  const geminiWindow = usage.windows!.find(window => window.name === "Gemini · 5h");
+  expect(geminiWindow?.used).toBeNull();
 
   const zeroSnapshot = quotaSnapshot("A", "v1", [group("Gemini Models", [bucket("zero", 0, T + 20 * MINUTE)])]);
   for (const modelsByGroup of [undefined, { "Gemini Models": [] as string[] }]) {
@@ -227,7 +265,7 @@ test("Q05 preserves tiny positive remaining precision so routing never treats it
   expect(stored.remainingPercent).toBeGreaterThan(0);
   expect(exhaustedUntil(snapshot, "gemini-helium-high", T)).toEqual({ blocked: false, until: null });
   const usage = toUsageResult(snapshot, { plan: "Ultra 20x", now: T });
-  const window = usage.windows!.find((item) => item.name.includes("Gemini Models"))!;
+  const window = usage.windows!.find((item) => item.name === "Gemini · 5h")!;
   expect(window.used).toBeCloseTo(99.9999, 8);
   expect(window.used).toBeLessThan(100);
   const store = new QuotaStore([snapshot]);

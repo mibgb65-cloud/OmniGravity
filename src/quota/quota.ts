@@ -199,8 +199,27 @@ export function exhaustedUntil(snapshot: QuotaSnapshot, model: string, now: numb
   return latest === null ? { blocked: false, until: null } : { blocked: true, until: latest };
 }
 
+// Magpie 还用窗口名匹配限额。只缩写已知周期，保留自定义窗口的区别；
+// 不用 pool 合并行，否则宿主会按池成员而非现有 models 列表匹配请求。
+function windowPeriod(bucket: QuotaBucket): string {
+  const name = bucket.name.trim().replace(/\s+/g, " ");
+  if (/^(?:5h|(?:5|five)[ -]?hours?)(?: limit remaining)?$/i.test(name)) return "5h";
+  if (/^(?:7d|7 days?|week(?:ly)?)(?: limit remaining)?$/i.test(name)) return "7d";
+  if (bucket.name === bucket.id) {
+    if (/^5h$/i.test(bucket.window)) return "5h";
+    if (/^(?:weekly|7d)$/i.test(bucket.window)) return "7d";
+  }
+  return name;
+}
+
+function windowGroup(name: string): string {
+  return name.replace(/^Gemini Models$/i, "Gemini")
+    .replace(/^Claude (?:and|&) GPT Models$/i, "Claude/GPT");
+}
+
 export function toUsageResult(snapshot: QuotaSnapshot, context: UsageContext): UsageResult {
   const windows: UsageWindow[] = [];
+  const distinctGroups = new Set(snapshot.groups.map(group => windowGroup(group.name))).size === snapshot.groups.length;
   for (const group of snapshot.groups) {
     const groupModels = context.modelsByGroup?.[group.name];
     if (group.buckets.length === 0) {
@@ -216,7 +235,12 @@ export function toUsageResult(snapshot: QuotaSnapshot, context: UsageContext): U
       }
       continue;
     }
-    for (const bucket of group.buckets) {
+    const label = distinctGroups ? windowGroup(group.name) : group.name;
+    const rows = group.buckets.map(bucket => ({ bucket, period: windowPeriod(bucket) }));
+    const distinctPeriods = new Set(rows.map(row => row.period)).size === rows.length;
+    const rank = (period: string) => period === "5h" ? 0 : period === "7d" ? 1 : 2;
+    rows.sort((a, b) => rank(a.period) - rank(b.period));
+    for (const { bucket, period } of rows) {
       const hasFraction = typeof bucket.remainingFraction === "number";
       let used: number | null = null;
       let aside = !groupModels?.length || !hasFraction;
@@ -230,13 +254,16 @@ export function toUsageResult(snapshot: QuotaSnapshot, context: UsageContext): U
         }
       }
       const window: UsageWindow = {
-        name: `${group.name} ${bucket.name}`,
+        name: `${label} · ${distinctPeriods ? period : bucket.name}`,
         used,
         ...(bucket.resetsAt ? { resetsAt: bucket.resetsAt } : {}),
         ...(aside ? { aside: true } : {}),
         ...(groupModels ? { models: [...groupModels] } : {}),
       };
-      if (group.description) window.display = group.description;
+      // display 会被加粗拼在每个百分比前。模型清单已由 models 表达，不重复占行。
+      if (group.description && !/^\s*models within this group\s*:/i.test(group.description)) {
+        window.display = group.description;
+      }
       windows.push(window);
     }
   }

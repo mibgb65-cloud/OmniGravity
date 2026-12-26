@@ -49,6 +49,7 @@ export interface HostCompatibility {
 
 export interface AuthRecord {
   type: "oauth";
+  uid?: string;
   credentialRef: string;
   expires: number;
   subject: string;
@@ -79,6 +80,7 @@ export interface SecretStore {
 
 export interface AuthCallbackSuccess {
   type: "success";
+  uid?: string;
   credentialRef: string;
   expires: number;
   subject: string;
@@ -327,6 +329,7 @@ export interface PluginHooks {
   config?: (cfg: ProviderConfig) => Promise<void> | void;
   auth?: {
     provider: string;
+    same?: (a: AuthRecord, b: AuthRecord) => boolean;
     methods: Array<Record<string, unknown>>;
     refresh?: (auth: AuthRecord, provider?: string) => Promise<Partial<AuthRecord> | undefined>;
     keepAlive?: boolean;

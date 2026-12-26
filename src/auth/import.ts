@@ -6,7 +6,6 @@ import type { ResolvedRuntime } from "../runtime";
 import { CredentialEnvelope } from "./envelope";
 import { REQUIRED_SCOPES } from "./permissions";
 import { planForTier, refreshOAuthToken } from "./oauth";
-import type { ExistingAuthorization } from "./oauth";
 
 export interface ImportedCredential {
   clientId: string;
@@ -26,6 +25,11 @@ const IMPORT_VERSION = 1;
 const MAX_IMPORT_ACCOUNTS = 100;
 const MAX_JSON_BYTES = 1024 * 1024;
 const CONTROL_CHARS = /[\u0000-\u001F\u007F]/;
+
+export function isAccountEmail(value: unknown): value is string {
+  return typeof value === "string" && value.length <= 320 && !CONTROL_CHARS.test(value) &&
+    /^[^\s@]+@[^\s@]+$/.test(value);
+}
 
 function isPlainObject(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
@@ -271,8 +275,6 @@ export async function importAuthorization(input: {
   runtime: ResolvedRuntime;
   raw: Record<string, unknown>;
   signal?: AbortSignal;
-  existingAccount?: ExistingAuthorization;
-  resolveExisting?: (subject: string) => ExistingAuthorization | undefined;
 }): Promise<AuthCallbackResult> {
   const { runtime } = input;
   if (input.signal?.aborted) {
@@ -333,7 +335,7 @@ export async function importAuthorization(input: {
     }
     const subject = typeof identity?.id === "string" ? identity.id.trim() : "";
     const email = typeof identity?.email === "string" ? identity.email.trim() : "";
-    if (!subject || !email) {
+    if (!subject || subject.length > 256 || CONTROL_CHARS.test(subject) || !isAccountEmail(email)) {
       return { type: "failed", error: "身份信息不完整 identity subject/email missing", code: "invalid_identity" };
     }
     if (identity?.verified_email !== true) {
@@ -390,13 +392,8 @@ export async function importAuthorization(input: {
     const tier = tierId.length > 0 && tierId.length <= 80 ? tierId : entry.tier;
     const plan = planForTier(tier);
 
-    const existing: ExistingAuthorization | undefined =
-      input.existingAccount && (!input.existingAccount.subject || input.existingAccount.subject === subject)
-        ? input.existingAccount
-        : input.resolveExisting?.(subject);
     const authVersion = Buffer.from(runtime.randomBytes(16)).toString("hex");
     const credentialRef = `og-cred-${Buffer.from(runtime.randomBytes(16)).toString("hex")}`;
-    const accountId = existing?.accountId ?? subject;
     if (input.signal?.aborted) {
       return { type: "failed", error: "导入已取消 (cancelled)", code: "cancelled", cancelled: true };
     }
@@ -411,7 +408,8 @@ export async function importAuthorization(input: {
       tier,
       authVersion,
       scopes,
-      accountId,
+      // Magpie 的 accountId 会覆盖邮箱显示；用 uid 区分同名账号，subject 仍是内部身份。
+      uid: subject,
     };
     const store = runtime.secretStore;
     if (!(store instanceof CredentialEnvelope) || !store.isProtected) {

@@ -149,6 +149,15 @@ test("web import rejects oversized JSON and over-limit batches before contacting
   expect(await run(["\uFEFF" + JSON.stringify(account)])).toMatchObject([{ type: "success" }]);
 });
 
+test("账号匹配只依据稳定主体，不因邮箱变更重复添加或因同名合并", async () => {
+  const { plugin } = await createFakeHost();
+  const same = plugin.auth!.same!;
+  const old = { type: "oauth" as const, credentialRef: "test", authVersion: "1", expires: T,
+    accountId: "123", subject: "123", email: "before@example.test" };
+  expect(same({ ...old, accountId: undefined, uid: "123", email: "after@example.test" }, old)).toBe(true);
+  expect(same({ ...old, accountId: undefined, uid: "456", subject: "456" }, old)).toBe(false);
+});
+
 test("I02 imports an OmniProxy export, verifies identity and project, and seals tokens with client config", async () => {
   const seed = accountSeed("A");
   const host = await createFakeHost({ accounts: [seed] });

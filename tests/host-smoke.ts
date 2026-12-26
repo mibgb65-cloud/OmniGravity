@@ -76,20 +76,31 @@ async function run(restart: boolean, previousB?: string, webImport = false) {
       plugins: [{ spec: provider, target }] });
     check(loaded.plugins.length === 1 && !loaded.plugins[0].error, "package.json 加载");
     if (webImport) {
+      if (restart) {
+        const renewal = await rpc("keepSignedIn", { provider, account: provider });
+        check(renewal.renewed, "旧数字账号续期");
+      }
       const list = await rpc("providers", {});
-      check(list.find((item: any) => item.id === provider)?.importable, "宿主识别文件导入");
+      const row = list.find((item: any) => item.id === provider);
+      check(row?.importable, "宿主识别文件导入");
+      check(row.icon?.startsWith("data:image/svg+xml,") && decodeURIComponent(row.icon).includes("<svg "), "内嵌图标");
+      if (restart) check(row.accounts[0]?.accountId === "mock@example.test", "旧账号续期后显示邮箱");
       const start = await rpc("authorize", { provider, method: 0, account: "new" });
       check(start.ok && start.method === "auto" && !start.url && start.instructions.includes("从文件导入"), "首屏不跳转 OAuth");
       await rpc("cancelAuthorization", { session: start.session });
       const text = JSON.stringify({
         clientId: "fake-id", clientSecret: "fake-client-secret", accessToken: "fake-access",
-        refreshToken: "fake-refresh", expiresAt: Date.now() + 3600000, subject: "mock-subject",
-        email: "mock@example.test", project: "mock-project",
+        refreshToken: "fake-refresh", expiresAt: Date.now() + 180000, subject: "mock-subject",
+        email: "untrusted@example.test", project: "mock-project",
       });
       const { results } = await rpc("importFiles", { provider, texts: ["{", text] });
       check(results[0]?.status === "failed" && results[1]?.status === (restart ? "updated" : "added"),
         "混合导入与同账号更新");
+      check(results[1].user === "mock@example.test", "显示 Google 验证邮箱而非文件自报邮箱");
       const saved = readFileSync(join(cwd, "plugin-auth.json"), "utf8");
+      const records = JSON.parse(saved);
+      check(Object.keys(records).length === 1 && records[provider].uid === "mock-subject" &&
+        records[provider].accountId === undefined, "稳定主体与显示名分离");
       check(!/fake-(access|refresh|client-secret)/.test(saved + JSON.stringify(results)) &&
         JSON.parse(saved)[provider]?.envelope, "导入后令牌不明文落盘或回显");
       console.log(`网页导入协议：${restart ? "重新导入" : "首次添加"}通过`);
@@ -105,7 +116,7 @@ async function run(restart: boolean, previousB?: string, webImport = false) {
     const info = await rpc("check", { provider, account });
     check(info.models.includes(model), "模型发现");
     const usage = await rpc("usage", { provider, account, asked: true });
-    check(usage.windows.some((w: any) => w.used === 25), "额度查询");
+    check(usage.windows.some((w: any) => w.name === "Gemini · 5h" && w.used === 25 && !w.display), "额度短标签与用量");
     const messages = [{ role: "user", content: "weather" }];
     const chat = (request: object, session = "host-session") => rpc("fetch", {
       ...common, account, session, body: Buffer.from(JSON.stringify({ model, messages, ...request })).toString("base64"),
@@ -147,6 +158,9 @@ try {
   writeFileSync(join(dir, "mock-google.js"), `
     globalThis.fetch = async (input) => {
       const url = String(input.url ?? input);
+      if (url === "https://oauth2.googleapis.com/token")
+        return Response.json({access_token:"fake-access-renewed", expires_in:3600,
+          scope:["cloud-platform", "userinfo.email", "userinfo.profile"].map(s => "https://www.googleapis.com/auth/" + s).join(" ")});
       if (url === "https://www.googleapis.com/oauth2/v2/userinfo")
         return Response.json({id:"mock-subject", email:"mock@example.test", verified_email:true});
       if (url === "https://cloudcode-pa.googleapis.com/v1internal:loadCodeAssist")
@@ -155,6 +169,12 @@ try {
     };
   `);
   await run(false, undefined, true);
+  // 在宿主停止后模拟 0.1.1 的账号元数据，保留真实测试封套和原始账号槽。
+  const authFile = join(dir, "web", "plugin-auth.json");
+  const legacy = JSON.parse(readFileSync(authFile, "utf8"));
+  legacy[provider].accountId = legacy[provider].subject;
+  delete legacy[provider].uid;
+  writeFileSync(authFile, JSON.stringify(legacy));
   const keyFile = join(dir, "web", "omnigravity-private", "key");
   const original = readFileSync(keyFile);
   await run(true, undefined, true);
