@@ -4,14 +4,15 @@ import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 
 // 直接运行上游原版 Bun 宿主，仅以 stdin/stdout 协议驱动，不导入插件或伪造输入。
-const source = join(process.argv[2] ?? join(tmpdir(), "magpie-ref", "repo"), "internal/plugin/host.js");
+const dist = process.argv[2] === "--dist";
+const source = join(process.argv[dist ? 3 : 2] ?? join(tmpdir(), "magpie-ref", "repo"), "internal/plugin/host.js");
 const js = readFileSync(source, "utf8").replaceAll("\r\n", "\n");
 const blob = createHash("sha1").update(`blob ${Buffer.byteLength(js)}\0`).update(js).digest("hex");
 if (blob !== "f33d4885dd1c9d279827d134f6226022259add6a") throw Error("请先核对新版本宿主源码");
 const dir = mkdtempSync(join(tmpdir(), "og-host-"));
 const key = join(dir, "mock.key");
 const provider = "omnigravity", model = "gemini-helium-high";
-const target = resolve(".");
+const target = resolve(dist ? "dist" : ".");
 const common = { provider, model, npm: "@ai-sdk/openai-compatible", url: "https://omnigravity.invalid/v1/chat/completions" };
 
 function check(ok: unknown, stage: string): asserts ok {
@@ -176,9 +177,12 @@ async function run(restart: boolean, previousB?: string, webImport = false) {
 }
 
 try {
-  writeFileSync(key, randomBytes(32), { mode: 0o600 });
   writeFileSync(join(dir, "host.js"), js);
-  await run(true, await run(false));
+  // 精简包不包含隔离登录模拟器；仍使用原版宿主验证导入、续期和推理。
+  if (!dist) {
+    writeFileSync(key, randomBytes(32), { mode: 0o600 });
+    await run(true, await run(false));
+  }
   // 只替换上游传输，使用未经修改的宿主及真实插件入口，不加载用户配置或访问 Google。
   mkdirSync(join(dir, "web"), { mode: 0o700 });
   writeFileSync(join(dir, "mock-google.js"), `

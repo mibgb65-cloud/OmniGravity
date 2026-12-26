@@ -1,6 +1,18 @@
 # OmniGravity
 
-Magpie 原生 Provider 插件，ID `omnigravity`，入口 `src/index.ts`。让 Magpie 的 OpenAI Chat Completions 网关直接使用已授权的 Google Code Assist 订阅，不运行 agy、OmniProxy 或额外推理服务。
+Magpie 原生 Provider 插件，ID `omnigravity`，源码入口 `src/index.ts`。让 Magpie 的 OpenAI Chat Completions 网关直接使用已授权的 Google Code Assist 订阅，不运行 agy、OmniProxy 或额外推理服务。
+
+## 安装或切换到精简版
+
+在 Magpie「插件」页面的安装框中填写完整地址（包括 `#dist`）：
+
+```text
+github:mibgb65-cloud/OmniGravity#dist
+```
+
+旧地址不带 `#dist`，更新后仍会下载 `main` 的源码和测试。切换时请先备份并保护 Magpie 配置及配套密钥，在插件页用上述地址重新安装同名插件，确认来源包含 `#dist` 后重新加载。无需删除账号。命令行可用 `magpie plugin add "github:mibgb65-cloud/OmniGravity#dist"`。
+
+`dist` 仅提供 `package.json` 和未压缩的 `index.js`，不含测试、导出脚本、开发依赖或离线模拟器。插件仍会读取凭据并访问 Google，Magpie 可能提示这些真实行为。需要导出账号或执行隔离测试时，请使用 `main` 源码。
 
 **只支持导入 Google 登录信息**：使用本项目导出脚本生成的 OmniProxy 账号 JSON，不提供 OAuth 授权码登录。导入会向 Google 验证身份和项目，并复用 OmniProxy 所用的官方 Antigravity 桌面客户端配置，请确认账号授权与 Google 条款风险。
 
@@ -73,6 +85,23 @@ npm run test:docker
 - `verify`：TypeScript 和 Bun 测试，含模拟宿主、调度算法、模拟 Docker 适配器；不需要已有登录或 Docker。
 - `test:host`：读取指定源码树的 `internal/plugin/host.js`，检查 Git blob 后在临时目录用 Bun 运行原文件，走 JSON 行协议；省略路径默认使用系统临时目录下的 `magpie-ref/repo`。不会读取本机 Magpie 配置。
 - `test:docker`：真实隔离测试，先按[部署指南](docs/deploy/docker.md)准备三个固定镜像。该脚本新建并清理本次资源，不接受外部卷或服务器地址。Windows 如未配置全局 Bun，npm 会使用项目本地 Bun 1.5.0。
+
+## 维护者发布流程
+
+在 `main` 根目录使用 `npm ci` 安装锁定的 Bun 版本。先运行 `npm run verify` 和源码宿主测试，再执行：
+
+```sh
+npm run build:dist
+npm run test:dist -- /absolute/path/to/magpie
+```
+
+`dist/` 是忽略的本地构建目录。检查产物，提交源码及版本变更并推送 `main` 后，在干净工作区执行：
+
+```sh
+npm run publish:dist -- /absolute/path/to/magpie
+```
+
+发布脚本校验远端 `main`、重建精简包、用原版宿主与模拟上游验证后，只向 `dist` 分支推送两个文件。提交信息记录对应的源码提交；不切换当前分支，不强推，相同产物不重复提交。省略 Magpie 路径时沿用 `test:host` 的默认位置。
 
 ## 维护入口
 

@@ -118,7 +118,7 @@ test("P01 builds one generateContent envelope preserving project, real model, sy
   const systemText = systemParts.map((part: any) => part.text).join("\n");
   expect(systemText).toContain("System rule sentinel");
   expect(systemText).toContain("Developer rule");
-  expect(systemText).not.toMatch(/[​‌‍﻿]/);
+  expect(systemText).not.toMatch(/[\u200B\u200C\u200D\uFEFF]/);
   expect((native.contents ?? []).map((content: any) => content.role)).toEqual(["user", "model", "user"]);
   expect(JSON.stringify(native)).toContain("Hello");
   expect(JSON.stringify(built.envelope)).not.toMatch(/paid|creditType|credits/i);

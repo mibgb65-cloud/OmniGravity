@@ -423,8 +423,11 @@ interface SubjectGeneration {
   credentialRef: string;
 }
 
+// 仅发布构建定义该常量，让打包器移除离线模拟传输和测试用回环登录。
+declare const OMNIGRAVITY_DIST: boolean;
+
 export const OmniGravityPlugin = async (input: MagpiePluginInput = {}, options?: unknown): Promise<PluginHooks> => {
-  const offline = !input.runtime && offlineRuntime(input);
+  const offline = typeof OMNIGRAVITY_DIST === "undefined" && !input.runtime && offlineRuntime(input);
   const imported = !input.runtime && !offline && importedRuntime(input);
   const runtime = resolveRuntime(input.runtime ?? (offline || imported || {}));
   const allowedCallers = parseAllowedCallers(process.env.OMNIGRAVITY_ALLOWED_CALLERS);
@@ -829,7 +832,10 @@ export const OmniGravityPlugin = async (input: MagpiePluginInput = {}, options?:
     cfg.provider[PROVIDER_ID] = buildProviderConfigEntry({});
   };
 
-  const authorize = async (
+  const authorize = typeof OMNIGRAVITY_DIST !== "undefined" ? async () => {
+    checkReady();
+    return waitForFileImport(runtime.oauthTimeoutMs);
+  } : async (
     inputs: Record<string, unknown> = {},
     ctx?: { signal?: AbortSignal; account?: AuthRecord },
   ): Promise<AuthorizationSession> => {
