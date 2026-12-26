@@ -1,6 +1,6 @@
 # OmniGravity：Magpie Docker 隔离安装与验证
 
-当前基线 **仅离线模拟** Google 端。真实 Linux 容器和 Magpie 网关验证通过，真实上游联调因授权与宿主安全约束阻塞，**不代表生产可用**。模拟测试禁止使用真实账号、生产凭据、生产卷或生产 VPS。以下命令只用于本机独立测试环境。
+当前可用方式为**导入 Google 登录信息**（`OMNIGRAVITY_MODE=imported`，见第 6 节），由插件按固定官方端点访问真实 Google 上游。插件不提供 OAuth 授权码登录，也不接受其他来源的登录信息。第 2–5 节的隔离模拟流程仅用于离线测试与回归验证，模拟测试禁止使用真实账号、生产凭据、生产卷或生产 VPS；真实导入模式会进行 Google 外联，请自行确认账号授权与 Google 条款风险。以下测试命令只用于本机独立测试环境。
 
 ## 1. 确认版本，安装 Docker
 
@@ -44,17 +44,17 @@ npm run test:docker
 
 模拟登录只解析 `https://offline.invalid/auth` 的临时地址，不访问该域名。脚本取本次 `redirect_uri`、`state`，给回环地址加模拟 code `offline-A` 或 `offline-B`，经 CLI 标准输入回填。Magpie 在容器内访问自己的 `127.0.0.1` 随机端口；插件检查路径、状态、重复参数及取消/超时。不要把授权 URL、回调、代码、令牌或私有正文发到聊天、日志或工单。
 
-若未来取得许可，远程用户应在受信浏览器完成独立应用授权，浏览器无法打开服务器回环时将**完整最终回调地址**粘回发起会话的受保护界面或 CLI 提示，不向公网开放回调端口。**当前并未启用真实登录**。需要独立 OAuth 应用、对应内部接口许可、已授权订阅账号及 `cloud-platform`、`userinfo.email`、`userinfo.profile` 范围；公开 OAuth 范围不等于内部 API 授权。上游可能调整协议或限制账号。不得导入官方秘密、桌面令牌或 DPAPI 数据。
+第 3 节仅描述隔离模拟模式的 OAuth 回环测试。**真实使用只接受导入 Google 登录信息**：没有 OAuth 授权码登录，导入模式的 `authorize` 返回 `authorization_blocked`。若未来开放真实 OAuth 登录，仍需独立 OAuth 应用、对应内部接口许可、已授权订阅账号及 `cloud-platform`、`userinfo.email`、`userinfo.profile` 范围；公开 OAuth 范围不等于内部 API 授权。上游可能调整协议或限制账号。
 
 逐个登录，首账号在 `omnigravity`，其他账号使用 `omnigravity#…`；同主体合并，指名重登用 `--account <账号>`。不要并发登录或让多个 Magpie 实例共享卷。通过 Magpie 管理面板逐账号退出，整供应商退出命令可能影响全部账号。`/magpie provider refresh omnigravity` 只刷新模型目录，不会触发专门的 OAuth 强制刷新；OAuth 由宿主按到期时间调 `auth.refresh`。测试通过模拟生成返回的账号和凭据代次验证，不能靠目录刷新成功来判断。
 
 - **模型发现**：按账号和授权版本分离；精确 ID 优先，仅兼容 `gemini-helium` 与 `gemini-4-helium`。普通与 tiered 分层，显式档位不静默降级，默认 high、medium、low、minimal、xhigh、ultra。历史 Gemini 仅按真实目录精确调用，Claude/GPT-OSS 须有选择器。能否在 `/v1/models` 选择还由 Magpie 暴露设置决定。
-- **额度展示**：Gemini 主组、Argon 独立组、Claude/GPT 共享组；未知不算零，不用目录 quotaInfo 充当订阅额度。仅精确零且有可信未来重置时预筛，同组耗尽取最晚有效时间。没有适用模型或可信证据时窗口只展示。模拟读取为进程内计算，不代表允许后台请求真实服务。
+- **额度展示**：Gemini 主组、Argon 独立组、Claude/GPT 共享组；未知不算零，不用目录 quotaInfo 充当订阅额度。仅精确零且有可信未来重置时预筛，同组耗尽取最晚有效时间。没有适用模型或可信证据时窗口只展示。隔离模拟的读取为进程内计算，不代表允许后台请求真实服务；导入模式则请求真实额度接口。
 - **路由**：只由宿主调度，支持顺序、轮转、权重和固定账号。冒烟以 `X-Magpie-Account` 指定 A/B，使用 `POST /v1/chat/completions` 和 `omnigravity/gemini-helium-high` 验证 JSON/SSE。工具轮次保持同一独立 `X-Session-Id` 并原样回送首轮 ID、函数名、参数。不能仅靠同样的首条文本续接。套餐偏好、最多三次、严格按限流归属切换、网关不重放仍不是已验证的原生保证，见[宿主说明](../compatibility.md)。
 
 ## 4. 持久化、备份、更新与回滚
 
-配置卷包含 `/config/magpie/settings.json`、`plugins.json`、`plugin-auth.json`、运行时和其他宿主数据。OAuth 令牌封装在 AES-256-GCM 密文中，`refresh` 是公开随机修订号，元数据仍需保护。不得打印认证文件或通过导出令牌排障。独立测试密钥须与卷分开保管，遗失不能解封；同一宿主进程内的其他插件并非安全隔离边界，不要混装不可信插件。模拟密钥不得用于生产。升级时保留旧镜像摘要、旧插件源码、密钥和匹配的停机备份；新摘要未核对前禁止自动替换。
+配置卷包含 `/config/magpie/settings.json`、`plugins.json`、`plugin-auth.json`、运行时和其他宿主数据。OAuth 令牌封装在 AES-256-GCM 密文中，`refresh` 是公开随机修订号，元数据仍需保护。不得打印认证文件或通过导出令牌排障。独立测试密钥须与卷分开保管，遗失不能解封；同一宿主进程内的其他插件并非安全隔离边界，不要混装不可信插件。隔离模拟的测试密钥不得用于导入真实账号。升级时保留旧镜像摘要、旧插件源码、密钥和匹配的停机备份；新摘要未核对前禁止自动替换。
 
 脚本实际使用停机只读复制，回滚时从备份复制到全新隔离卷，原卷不覆盖。以下为可选 Linux Bash 归档示例，**未作为脚本的验收路径**。仅对已停止的专属测试卷操作；预先准备仅 UID 65532 可写的绝对路径备份目录、一个已核对的本地镜像 ID 和可信的卷名。`chown` 仅说明空目录准备要求，不在 Magpie 服务中提权。已有属主不是 65532 时，由管理员在独立空卷准备阶段执行 `chown 65532:65532 /data`，失败即停。不要解包来源不明的归档。
 
@@ -83,7 +83,7 @@ docker run --rm --pull=never --network=none --user 65532:65532 --entrypoint /bin
 | 现象 | 处理 |
 |---|---|
 | 引擎管道不存在或拒绝访问 | 启动 Docker Desktop，核对本地上下文和调用者权限，不切换到远程引擎。 |
-| 宿主不兼容、找不到插件 | 确认只读目录、入口、Bun 架构、密钥权限和模拟模式；不要伪造能力清单。 |
+| 宿主不兼容、找不到插件 | 确认只读目录、入口、Bun 架构、密钥权限和运行模式（`isolated-mock` 或 `imported`）；不要伪造能力清单。 |
 | 模型为空或网关超时 | 先查登录、目录刷新、供应商开关，再重启隔离容器加载已注册插件。切勿为排障开放公网。 |
 | 额度未读取 | 检查自动读取设置；普通插件不保证收到 asked，未知窗口不要算成零。 |
 | 重建后拒绝解封或续接 | 检查卷和独立密钥配对，必要时重登。签名不持久化，重启后重新开始工具轮次。 |
@@ -91,11 +91,11 @@ docker run --rm --pull=never --network=none --user 65532:65532 --entrypoint /bin
 
 停用时先停掉测试实例；在 Magpie 插件管理界面关闭对应路径的插件，保留受保护的备份，不改写其他账号或已有卷。
 
-## 6. 导入模式（真实账号）
+## 6. 导入模式（真实账号，当前唯一真实用法）
 
-需要复用 OmniProxy 已有 Google 登录态、且不新建 OAuth 客户端时，可显式使用 `OMNIGRAVITY_MODE=imported`。该模式会访问真实 Google 端点，复用 OmniProxy 凭据内的 `clientId/clientSecret` 进行续期，需自行确认账号授权与 Google 条款风险；隔离模拟流程保持不变。
+插件只接受导入 Google 登录信息：通过 `OMNIGRAVITY_MODE=imported` 复用 OmniProxy 已有的 Google 登录态，不新建 OAuth 客户端。该模式会访问真实 Google 端点，复用 OmniProxy 凭据内的 `clientId/clientSecret` 进行续期，需自行确认账号授权与 Google 条款风险；隔离模拟流程保持不变。
 
-1. 在 Windows 当前用户下运行 `bun scripts/export-omniproxy.ts`，默认导出最近更新的 1 个已认证 Google 订阅账号；`--account <email|id>` 指定账号，`--out <file>` 指定输出路径。脚本通过 DPAPI 解封 OmniProxy 的 credential 文件，只打印脱敏摘要。
+1. 在 Windows 当前用户下运行 `bun scripts/export-omniproxy.ts`，默认导出最近更新的 1 个已认证 Google 订阅账号；`--account <email|id>` 指定账号，`--all` 导出全部，`--out <file>` 指定输出路径。脚本通过 DPAPI 解封 OmniProxy 的 credential 文件，只打印脱敏摘要。
 2. 以 `OMNIGRAVITY_MODE=imported`、`OMNIGRAVITY_KEY_FILE=/run/og/key`（或 `OMNIGRAVITY_OFFLINE_KEY_FILE`）启动容器，其余密钥卷、只读挂载和 Bun 运行时准备与第 2 节相同。
 3. 将导出 JSON 复制进容器并执行 `/magpie accounts import omnigravity /tmp/og-import.json --yes`，随后重启容器，使网关加载新账号的模型端点。导入后删除导出文件；凭据在 `/config/magpie/plugin-auth.json` 中以封套密文保存。
 4. 该模式不提供 OAuth 授权码登录；登录态来自导入的凭据，过期时插件使用凭据内的客户端配置自动续期。不要与 OmniProxy 同时刷新同一账号，除非确认刷新令牌可重复使用。
