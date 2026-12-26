@@ -987,211 +987,6 @@ async function importAuthorization(input) {
   }
 }
 
-// src/models/catalog.ts
-var MODEL_ID_PATTERN = /^[A-Za-z0-9._-]{1,128}$/;
-var MAX_MODELS = 1000;
-var MAX_SORTS = 32;
-var MAX_GROUPS = 64;
-var MAX_IDS_PER_GROUP = 1000;
-var ORCHESTRATOR_NAMES = new Map([
-  ["gemini-pro-orchestrator", "Orchestrator"],
-  ["gemini-pro-orchestrator-neon", "Orchestrator (Neon)"],
-  ["gemini-pro-orchestrator-carbon", "Orchestrator (Carbon)"],
-  ["gemini-pro-orchestrator-argon", "Orchestrator (Argon)"],
-  ["gemini-pro-orchestrator-g1-pro", "Orchestrator (Argon \xB7 G1 Pro)"]
-]);
-function invalid(message) {
-  throw failure("invalid_response", 502, `\u6A21\u578B\u76EE\u5F55\u65E0\u6548 invalid catalog: ${message}`);
-}
-function isPlainObject3(value) {
-  return typeof value === "object" && value !== null && !Array.isArray(value);
-}
-function isValidModelId(id) {
-  return MODEL_ID_PATTERN.test(id);
-}
-function isChatModel(id, entry) {
-  if (entry.isInternal !== undefined && entry.isInternal !== false || entry.disabled !== undefined && entry.disabled !== false)
-    return false;
-  if (id.includes("embedding") || id.includes("tts") || id.includes("-image"))
-    return false;
-  if (/(^|[-_])(unknown|alien|completion|complete)([-_]|$)/i.test(id))
-    return false;
-  if (id === "chat_completion" || id === "tab_complete")
-    return false;
-  return true;
-}
-function familyOf(id) {
-  if (id.startsWith("claude-"))
-    return "claude";
-  if (id.startsWith("gpt-oss-"))
-    return "gpt-oss";
-  if (id.startsWith("gemini-"))
-    return "gemini";
-  return "other";
-}
-function parseAvailableModels(raw, options = {}) {
-  if (!isPlainObject3(raw))
-    invalid("response is not an object");
-  if (!isPlainObject3(raw.models))
-    invalid("models table missing");
-  const models = raw.models;
-  const modelIds = Object.keys(models);
-  if (modelIds.length > MAX_MODELS)
-    invalid("too many models");
-  const entries = Object.create(null);
-  for (const id of modelIds) {
-    if (!isValidModelId(id))
-      invalid(`invalid model id`);
-    const value = models[id];
-    if (!isPlainObject3(value))
-      invalid(`model entry is not an object`);
-    entries[id] = value;
-  }
-  const selectedOrder = [];
-  const selectedSet = new Set;
-  if (raw.agentModelSorts !== undefined) {
-    if (!Array.isArray(raw.agentModelSorts))
-      invalid("agentModelSorts is not an array");
-    if (raw.agentModelSorts.length > MAX_SORTS)
-      invalid("too many agentModelSorts");
-    for (const sort of raw.agentModelSorts) {
-      if (!isPlainObject3(sort))
-        invalid("sort entry is not an object");
-      if (!Array.isArray(sort.groups))
-        invalid("sort groups missing");
-      if (sort.groups.length > MAX_GROUPS)
-        invalid("too many groups in sort");
-      for (const group of sort.groups) {
-        if (!isPlainObject3(group))
-          invalid("group is not an object");
-        if (!Array.isArray(group.modelIds))
-          invalid("group modelIds missing");
-        if (group.modelIds.length > MAX_IDS_PER_GROUP)
-          invalid("too many ids in group");
-        for (const rawId of group.modelIds) {
-          if (typeof rawId !== "string" || !isValidModelId(rawId))
-            invalid("invalid selector model id");
-          if (!Object.prototype.hasOwnProperty.call(entries, rawId))
-            invalid(`dangling selector reference`);
-          if (!selectedSet.has(rawId)) {
-            selectedSet.add(rawId);
-            selectedOrder.push(rawId);
-          }
-        }
-      }
-    }
-  }
-  const routable = Object.create(null);
-  const publishedOrder = [...selectedOrder];
-  for (const id of modelIds) {
-    const entry = entries[id];
-    const family = familyOf(id);
-    const selected = selectedSet.has(id);
-    if (!isChatModel(id, entry))
-      continue;
-    if (!selected && family !== "gemini")
-      continue;
-    const rawName = typeof entry.displayName === "string" ? entry.displayName.trim() : "";
-    const role = ORCHESTRATOR_NAMES.get(id);
-    const name = rawName && rawName !== id ? rawName : role ?? id;
-    routable[id] = { id, name, family };
-    if (role && !selected)
-      publishedOrder.push(id);
-  }
-  const published = [];
-  for (const id of publishedOrder) {
-    const model = routable[id];
-    if (model)
-      published.push({ id, name: model.name, family: model.family, selected: selectedSet.has(id) });
-  }
-  return {
-    accountId: options.accountId ?? "",
-    authVersion: options.authVersion ?? "",
-    project: options.project ?? "",
-    fetchedAt: options.now ?? Date.now(),
-    stale: false,
-    published,
-    routable
-  };
-}
-function isTimeoutError(error) {
-  if (error instanceof Error) {
-    if (error.name === "TimeoutError")
-      return true;
-    if (/timed?\s*out/i.test(error.message))
-      return true;
-  }
-  return false;
-}
-
-class CatalogStore {
-  catalogs = new Map;
-  constructor(initial) {
-    for (const catalog of initial ?? []) {
-      this.catalogs.set(catalog.accountId, catalog);
-    }
-  }
-  async refresh(account, fetchRaw, options = {}) {
-    const existing = this.get(account.id, account.authVersion);
-    if (!options.force && existing && existing.project === account.project && !existing.stale) {
-      return existing;
-    }
-    let raw;
-    try {
-      raw = await fetchRaw();
-    } catch (error) {
-      if (isTimeoutError(error)) {
-        this.markStale(account.id);
-        throw failure("catalog_timeout", 504, "\u6A21\u578B\u76EE\u5F55\u8BF7\u6C42\u8D85\u65F6 catalog timeout");
-      }
-      if (isPluginError(error)) {
-        throw error;
-      }
-      throw failure("catalog_unavailable", 502, "\u6A21\u578B\u76EE\u5F55\u4E0D\u53EF\u7528 catalog unavailable");
-    }
-    const parsed = parseAvailableModels(raw, {
-      accountId: account.id,
-      authVersion: account.authVersion,
-      project: account.project,
-      now: options.now ?? Date.now()
-    });
-    this.catalogs.set(account.id, parsed);
-    return parsed;
-  }
-  get(accountId, authVersion) {
-    const catalog = this.catalogs.get(accountId);
-    if (!catalog)
-      return;
-    if (authVersion !== undefined && catalog.authVersion !== authVersion)
-      return;
-    return catalog;
-  }
-  invalidate(accountId) {
-    this.catalogs.delete(accountId);
-  }
-  markStale(accountId) {
-    const existing = this.catalogs.get(accountId);
-    if (existing) {
-      this.catalogs.set(accountId, { ...existing, stale: true });
-    }
-  }
-  publishForAccount(accountId, authVersion) {
-    const catalog = this.get(accountId, authVersion);
-    if (!catalog) {
-      throw failure("catalog_unavailable", 404, "\u6A21\u578B\u76EE\u5F55\u4E0D\u53EF\u7528 catalog unavailable");
-    }
-    const models = Object.create(null);
-    for (const published of catalog.published) {
-      const entry = Object.prototype.hasOwnProperty.call(catalog.routable, published.id) ? catalog.routable[published.id] : undefined;
-      models[published.id] = {
-        id: published.id,
-        name: entry?.name ?? published.name
-      };
-    }
-    return models;
-  }
-}
-
 // src/models/naming.ts
 var HELIUM_SPELLINGS = {
   "gemini-helium": "gemini-4-helium",
@@ -1245,6 +1040,16 @@ function spellingsFor(base) {
 }
 function layerSuffix(tiered) {
   return tiered ? "-tiered" : "";
+}
+function geminiBaseForTier(id) {
+  const { base, tiered, effort } = parseModelId(id);
+  if (!DEFAULT_EFFORT_ORDER.some((level) => level === effort))
+    return;
+  if (!base.startsWith("gemini-") || base.endsWith("-") || base.startsWith("gemini-pro-orchestrator"))
+    return;
+  if (parseModelId(base).effort)
+    return;
+  return base + layerSuffix(tiered);
 }
 function unavailable(model) {
   throw failure("model_unavailable", 404, `\u6A21\u578B\u4E0D\u53EF\u7528 model unavailable: ${model}`);
@@ -1365,6 +1170,222 @@ function resolveModelForAccount(catalog, request) {
     }
   }
   unavailable(model);
+}
+
+// src/models/catalog.ts
+var MODEL_ID_PATTERN = /^[A-Za-z0-9._-]{1,128}$/;
+var MAX_MODELS = 1000;
+var MAX_SORTS = 32;
+var MAX_GROUPS = 64;
+var MAX_IDS_PER_GROUP = 1000;
+var ORCHESTRATOR_NAMES = new Map([
+  ["gemini-pro-orchestrator", "Orchestrator"],
+  ["gemini-pro-orchestrator-neon", "Orchestrator (Neon)"],
+  ["gemini-pro-orchestrator-carbon", "Orchestrator (Carbon)"],
+  ["gemini-pro-orchestrator-argon", "Orchestrator (Argon)"],
+  ["gemini-pro-orchestrator-g1-pro", "Orchestrator (Argon \xB7 G1 Pro)"]
+]);
+function invalid(message) {
+  throw failure("invalid_response", 502, `\u6A21\u578B\u76EE\u5F55\u65E0\u6548 invalid catalog: ${message}`);
+}
+function isPlainObject3(value) {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+function isValidModelId(id) {
+  return MODEL_ID_PATTERN.test(id);
+}
+function isChatModel(id, entry) {
+  if (entry.isInternal !== undefined && entry.isInternal !== false || entry.disabled !== undefined && entry.disabled !== false)
+    return false;
+  if (id.includes("embedding") || id.includes("tts") || id.includes("-image"))
+    return false;
+  if (/(^|[-_])(unknown|alien|completion|complete)([-_]|$)/i.test(id))
+    return false;
+  if (id === "chat_completion" || id === "tab_complete")
+    return false;
+  return true;
+}
+function familyOf(id) {
+  if (id.startsWith("claude-"))
+    return "claude";
+  if (id.startsWith("gpt-oss-"))
+    return "gpt-oss";
+  if (id.startsWith("gemini-"))
+    return "gemini";
+  return "other";
+}
+function parseAvailableModels(raw, options = {}) {
+  if (!isPlainObject3(raw))
+    invalid("response is not an object");
+  if (!isPlainObject3(raw.models))
+    invalid("models table missing");
+  const models = raw.models;
+  const modelIds = Object.keys(models);
+  if (modelIds.length > MAX_MODELS)
+    invalid("too many models");
+  const entries = Object.create(null);
+  for (const id of modelIds) {
+    if (!isValidModelId(id))
+      invalid(`invalid model id`);
+    const value = models[id];
+    if (!isPlainObject3(value))
+      invalid(`model entry is not an object`);
+    entries[id] = value;
+  }
+  const selectedOrder = [];
+  const selectedSet = new Set;
+  if (raw.agentModelSorts !== undefined) {
+    if (!Array.isArray(raw.agentModelSorts))
+      invalid("agentModelSorts is not an array");
+    if (raw.agentModelSorts.length > MAX_SORTS)
+      invalid("too many agentModelSorts");
+    for (const sort of raw.agentModelSorts) {
+      if (!isPlainObject3(sort))
+        invalid("sort entry is not an object");
+      if (!Array.isArray(sort.groups))
+        invalid("sort groups missing");
+      if (sort.groups.length > MAX_GROUPS)
+        invalid("too many groups in sort");
+      for (const group of sort.groups) {
+        if (!isPlainObject3(group))
+          invalid("group is not an object");
+        if (!Array.isArray(group.modelIds))
+          invalid("group modelIds missing");
+        if (group.modelIds.length > MAX_IDS_PER_GROUP)
+          invalid("too many ids in group");
+        for (const rawId of group.modelIds) {
+          if (typeof rawId !== "string" || !isValidModelId(rawId))
+            invalid("invalid selector model id");
+          if (!Object.prototype.hasOwnProperty.call(entries, rawId))
+            invalid(`dangling selector reference`);
+          if (!selectedSet.has(rawId)) {
+            selectedSet.add(rawId);
+            selectedOrder.push(rawId);
+          }
+        }
+      }
+    }
+  }
+  const routable = Object.create(null);
+  const publishedOrder = [...selectedOrder];
+  for (const id of modelIds) {
+    const entry = entries[id];
+    const family = familyOf(id);
+    const selected = selectedSet.has(id);
+    if (!isChatModel(id, entry))
+      continue;
+    if (!selected && family !== "gemini")
+      continue;
+    const rawName = typeof entry.displayName === "string" ? entry.displayName.trim() : "";
+    const role = ORCHESTRATOR_NAMES.get(id);
+    const name = rawName && rawName !== id ? rawName : role ?? id;
+    routable[id] = { id, name, family };
+    if (role && !selected)
+      publishedOrder.push(id);
+  }
+  const published = [];
+  const missingBases = new Set;
+  for (const id of publishedOrder) {
+    const model = routable[id];
+    if (!model)
+      continue;
+    const selected = selectedSet.has(id);
+    published.push({ id, name: model.name, family: model.family, selected });
+    if (!selected || model.family !== "gemini")
+      continue;
+    const base = geminiBaseForTier(id);
+    if (base && !entries[base])
+      missingBases.add(base);
+  }
+  for (const id of missingBases) {
+    published.push({ id, name: id, family: "gemini", selected: false });
+  }
+  return {
+    accountId: options.accountId ?? "",
+    authVersion: options.authVersion ?? "",
+    project: options.project ?? "",
+    fetchedAt: options.now ?? Date.now(),
+    stale: false,
+    published,
+    routable
+  };
+}
+function isTimeoutError(error) {
+  if (error instanceof Error) {
+    if (error.name === "TimeoutError")
+      return true;
+    if (/timed?\s*out/i.test(error.message))
+      return true;
+  }
+  return false;
+}
+
+class CatalogStore {
+  catalogs = new Map;
+  constructor(initial) {
+    for (const catalog of initial ?? []) {
+      this.catalogs.set(catalog.accountId, catalog);
+    }
+  }
+  async refresh(account, fetchRaw, options = {}) {
+    const existing = this.get(account.id, account.authVersion);
+    if (!options.force && existing && existing.project === account.project && !existing.stale) {
+      return existing;
+    }
+    let raw;
+    try {
+      raw = await fetchRaw();
+    } catch (error) {
+      if (isTimeoutError(error)) {
+        this.markStale(account.id);
+        throw failure("catalog_timeout", 504, "\u6A21\u578B\u76EE\u5F55\u8BF7\u6C42\u8D85\u65F6 catalog timeout");
+      }
+      if (isPluginError(error)) {
+        throw error;
+      }
+      throw failure("catalog_unavailable", 502, "\u6A21\u578B\u76EE\u5F55\u4E0D\u53EF\u7528 catalog unavailable");
+    }
+    const parsed = parseAvailableModels(raw, {
+      accountId: account.id,
+      authVersion: account.authVersion,
+      project: account.project,
+      now: options.now ?? Date.now()
+    });
+    this.catalogs.set(account.id, parsed);
+    return parsed;
+  }
+  get(accountId, authVersion) {
+    const catalog = this.catalogs.get(accountId);
+    if (!catalog)
+      return;
+    if (authVersion !== undefined && catalog.authVersion !== authVersion)
+      return;
+    return catalog;
+  }
+  invalidate(accountId) {
+    this.catalogs.delete(accountId);
+  }
+  markStale(accountId) {
+    const existing = this.catalogs.get(accountId);
+    if (existing) {
+      this.catalogs.set(accountId, { ...existing, stale: true });
+    }
+  }
+  publishForAccount(accountId, authVersion) {
+    const catalog = this.get(accountId, authVersion);
+    if (!catalog) {
+      throw failure("catalog_unavailable", 404, "\u6A21\u578B\u76EE\u5F55\u4E0D\u53EF\u7528 catalog unavailable");
+    }
+    const models = Object.create(null);
+    for (const published of catalog.published) {
+      const entry = Object.prototype.hasOwnProperty.call(catalog.routable, published.id) ? catalog.routable[published.id] : undefined;
+      models[published.id] = {
+        id: published.id,
+        name: entry?.name ?? published.name
+      };
+    }
+    return models;
+  }
 }
 
 // src/routing/retry_after.ts
