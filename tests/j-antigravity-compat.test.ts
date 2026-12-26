@@ -308,11 +308,14 @@ test("J06 accepts the whole Antigravity family (desktop app and CLI aliases) und
 
 test("J07 Magpie 无调用方探测：15 个 Gemini 档位保留原型号，不额外指定思考参数", async () => {
   const host = await createFakeHost({ accounts: [accountSeed("A")], runtime: { antigravityCompat: true } });
-  const models = ["gemini-4-neon", "gemini-4-carbon", "gemini-4-hydrogen", "gemini-helium"].flatMap(
+  const bases = ["gemini-4-neon", "gemini-4-carbon", "gemini-4-hydrogen", "gemini-helium"];
+  const models = bases.flatMap(
     base => (base.endsWith("carbon") ? ["low", "medium", "high"] : ["low", "medium", "high", "xhigh"])
       .map(level => `${base}-${level}`),
   );
   host.upstream.setModelsResponse("A", availableModelsRaw(models));
+  expect(Object.keys(await host.models("A"))).toEqual([...models, ...bases]);
+  expect(host.upstream.generateCalls).toHaveLength(0);
   for (const model of models) {
     const response = await host.chat("A", {
       model, messages: [{ role: "user", content: "hi" }], max_tokens: 16,
@@ -442,7 +445,8 @@ test("J11 网页开关只改变 Gemini 推理出口，复用 loader 也读取最
   await host.usage("A");
   await chat(claude);
   await chat(gemini);
-  await chat(gemini, true);
+  await chat("gemini-4-neon", true);
+  expect(host.upstream.generateCalls.at(-1)?.model).toBe(gemini);
   host.providerOptions.geminiRelay = false;
   await chat(gemini);
   expect(paths).toEqual(["/v1internal:generateContent", "/v1internal:streamGenerateContent"]);

@@ -138,18 +138,80 @@ test("编排型号按账号补充，保持官方排序、名称与原始 ID，�
     { accountId: "B", authVersion: "v1" });
   const store = new CatalogStore([a, b]);
   const models = store.publishForAccount("A", "v1");
-  expect(Object.keys(models)).toEqual(["gemini-4-neon-high", carbon, neon, base]);
+  expect(Object.keys(models)).toEqual(["gemini-4-neon-high", carbon, neon, base, "gemini-4-neon"]);
   expect(models[carbon].name).toBe("Orchestrator (Carbon Preview)");
   expect(models[neon].name).toBe("Orchestrator (Neon)");
   expect(models[base].name).toBe("Orchestrator");
-  expect(a.published.map(entry => entry.selected)).toEqual([true, true, false, false]);
+  expect(a.published.map(entry => entry.selected)).toEqual([true, true, false, false, false]);
   expect(Object.keys(store.publishForAccount("B", "v1"))).toEqual([argon]);
   expect(resolveModelForAccount(a, { model: neon }).upstreamModel).toBe(neon);
   expectPluginFailure(() => resolveModelForAccount(a, { model: argon }), "model_unavailable");
   expectPluginFailure(() => resolveModelForAccount(b, { model: carbon }), "model_unavailable");
 });
 
-test("M02 publishes only supported selected chat models once, using ID for missing names without guessing capabilities", () => {
+test("Gemini 基础型号仅从当前账号可选且能默认路由的档位补齐", () => {
+  const selected = [
+    "gemini-4-neon-low", "gemini-4-neon-high", "gemini-4-neon-low",
+    "gemini-4-carbon-preview", "gemini-other-none", "gemini-other-low-high",
+    "gemini-pro-orchestrator-high", "claude-opus-5-5-high", "gpt-oss-120b-high",
+  ];
+  const catalog = parseAvailableModels(availableModelsRaw([...selected, "gemini-4-hydrogen-high"], {
+    selectedIds: selected,
+    disabled: ["gemini-4-carbon-high"],
+    internal: ["gemini-helium-medium"],
+  }), { accountId: "A", authVersion: "v1" });
+  const models = new CatalogStore([catalog]).publishForAccount("A", "v1");
+  expect(Object.keys(models)).toEqual([...new Set(selected), "gemini-4-neon"]);
+  expect(models["gemini-4-neon"]).toEqual({ id: "gemini-4-neon", name: "gemini-4-neon" });
+  expect(catalog.routable["gemini-4-neon"]).toBeUndefined();
+  expect(catalog.published.at(-1)?.selected).toBe(false);
+  expectPluginFailure(() => resolveModelForAccount(catalog, { model: "gemini-4-hydrogen" }), "model_unavailable");
+});
+
+test("已有基础型号保留原名和精确路由，不重新展示禁用、内部或未选中的基础型号", () => {
+  const base = "gemini-4-neon";
+  const selected = [`${base}-high`, base, "gemini-4-carbon-low", "gemini-helium-medium", "gemini-4-hydrogen-high"];
+  const catalog = parseAvailableModels(availableModelsRaw([...selected, "gemini-4-hydrogen"], {
+    selectedIds: selected,
+    displayNames: { [base]: "Neon Preview" },
+    disabled: ["gemini-4-carbon"],
+    internal: ["gemini-helium"],
+  }));
+  expect(catalog.published.map(entry => entry.id)).toEqual(selected);
+  expect(catalog.published[1].name).toBe("Neon Preview");
+  expect(resolveModelForAccount(catalog, { model: base, effort: "high" })).toMatchObject({
+    exact: true, upstreamModel: base,
+  });
+});
+
+test("基础型号按账号选择默认或显式档位，精确 ID 不被覆盖且不跨 tiered 层", async () => {
+  const host = await createFakeHost();
+  const base = "gemini-4-neon";
+  host.upstream.setModelsResponse("A", availableModelsRaw([`${base}-low`, `${base}-high`]));
+  host.upstream.setModelsResponse("B", availableModelsRaw([`${base}-tiered-high`, `${base}-medium`]));
+  expect(Object.keys(await host.models("A"))).toEqual([`${base}-low`, `${base}-high`, base]);
+  expect(Object.keys(await host.models("B"))).toEqual([`${base}-tiered-high`, `${base}-medium`, `${base}-tiered`, base]);
+  expect(host.upstream.generateCalls).toHaveLength(0);
+  for (const [account, model, effort, target] of [
+    ["A", base, undefined, `${base}-high`],
+    ["A", base, "low", `${base}-low`],
+    ["A", `${base}-low`, "high", `${base}-low`],
+    ["B", base, undefined, `${base}-medium`],
+    ["B", `${base}-tiered`, undefined, `${base}-tiered-high`],
+  ] as const) {
+    const response = await host.chat(account, {
+      model, reasoning_effort: effort, messages: [{ role: "user", content: "hi" }],
+    });
+    expect(response.status).toBe(200);
+    expect(host.upstream.generateCalls.at(-1)?.model).toBe(target);
+    expect(await response.json()).toMatchObject({ model });
+  }
+  host.upstream.setModelsResponse("A", availableModelsRaw([], { disabled: [`${base}-high`] }));
+  expect(Object.keys(await host.models("A", { refresh: true }))).toEqual([]);
+  expect((await host.models("B"))[base]).toBeDefined();
+});
+
+test("M02 publishes only supported selected chat models and their Gemini bases once, without guessing capabilities", () => {
   const raw = {
     models: {
       "gemini-helium-high": { displayName: "Gemini Helium High" },
@@ -189,8 +251,7 @@ test("M02 publishes only supported selected chat models once, using ID for missi
     ],
   };
   const catalog = parseAvailableModels(raw, { accountId: "A", project: "project-A", authVersion: "v1", now: T });
-  expect(catalog.published.map((model) => model.id).sort()).toEqual(["gemini-2.5-pro", "gemini-helium-high"]);
-  expect(catalog.published.length).toBe(2);
+  expect(catalog.published.map((model) => model.id).sort()).toEqual(["gemini-2.5-pro", "gemini-helium", "gemini-helium-high"]);
   expect(catalog.published.find((model) => model.id === "gemini-helium-high")?.name).toBe("Gemini Helium High");
   expect(catalog.published.find((model) => model.id === "gemini-2.5-pro")?.name).toBe("gemini-2.5-pro");
   expect(catalog.published.some((model) => model.id === "claude-sonnet-4")).toBe(false);
@@ -223,7 +284,7 @@ test("M03 distinguishes selector publication from exact routable historical Gemi
   };
   const catalog = parseAvailableModels(raw, { accountId: "A", project: "project-A", authVersion: "v1", now: T });
   const publishedIds = catalog.published.map((model) => model.id).sort();
-  expect(publishedIds).toEqual(["claude-sonnet-selected", "gemini-helium-high", "gpt-oss-120b-selected"]);
+  expect(publishedIds).toEqual(["claude-sonnet-selected", "gemini-helium", "gemini-helium-high", "gpt-oss-120b-selected"]);
   expect(Object.keys(catalog.routable).sort()).toEqual(
     [
       "claude-sonnet-selected",

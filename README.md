@@ -61,6 +61,12 @@ docker restart <container>
 
 模型可见仅表示账号目录包含该 ID，不保证上游接受聊天请求或提供 Antigravity 原生的多代理编排功能。
 
+### Gemini 基础型号与 Kettu
+
+在 Magpie 中重新获取模型后，当前账号的可选 Gemini 档位仍按原顺序展示。若上游目录缺少对应基础型号，插件会在列表末尾补上基础 ID，例如同时列出 `gemini-4-neon-high` 和 `gemini-4-neon`，便于 Google Antigravity ACP 合并档位后，Kettu 仍能匹配完整 ID。
+
+补充项只用于展示，不新增上游权限。请求补充的基础 ID 时，插件按显式档位或默认顺序（`high`、`medium`、`low`、`minimal`、`xhigh`、`ultra`）选择当前账号可用的档位，普通与 `tiered` 分开。已有精确 ID 优先；禁用、内部或未选中的基础型号不会被重新补入。
+
 ### Magpie 模型测试与 Antigravity 客户端
 
 默认无需设置 `OMNIGRAVITY_ALLOWED_CALLERS`，Magpie 的模型测试、Antigravity CLI、Desktop 和其他已获网关授权的客户端都可调用。若需要在同一实例测试并使用多个客户端，请保持该变量未设置。Magpie 的内置测试可能没有调用方标记，显式启用白名单后会被拒绝。

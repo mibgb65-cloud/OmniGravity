@@ -70,6 +70,15 @@ function layerSuffix(tiered: boolean): string {
   return tiered ? "-tiered" : "";
 }
 
+export function geminiBaseForTier(id: string): string | undefined {
+  const { base, tiered, effort } = parseModelId(id);
+  // 只展示无 effort 时也能解析的基础 ID，不能把 tiered 档位当成普通档位。
+  if (!DEFAULT_EFFORT_ORDER.some(level => level === effort)) return undefined;
+  if (!base.startsWith("gemini-") || base.endsWith("-") || base.startsWith("gemini-pro-orchestrator")) return undefined;
+  if (parseModelId(base).effort) return undefined;
+  return base + layerSuffix(tiered);
+}
+
 function unavailable(model: string): never {
   throw failure("model_unavailable", 404, `模型不可用 model unavailable: ${model}`);
 }
@@ -84,7 +93,7 @@ function selectableIds(catalog: AccountCatalog): Set<string> {
   const set = new Set<string>();
   if (Array.isArray(catalog.published)) {
     for (const entry of catalog.published) {
-      // 补充展示的角色仅支持精确 ID，不参与默认档位或别名推断。
+      // 补充展示的角色和基础 ID 都不是上游可选项，不参与档位推断。
       if (entry?.selected && typeof entry.id === "string") set.add(entry.id);
     }
   }

@@ -1,5 +1,6 @@
 import { failure, isPluginError } from "../errors";
 import type { AccountCatalog, ModelEntry, PublishedModel, RoutableModel } from "../types";
+import { geminiBaseForTier } from "./naming";
 
 export interface ParseCatalogOptions {
   accountId?: string;
@@ -118,9 +119,21 @@ export function parseAvailableModels(raw: unknown, options: ParseCatalogOptions 
   }
 
   const published: PublishedModel[] = [];
+  const missingBases = new Set<string>();
   for (const id of publishedOrder) {
     const model = routable[id];
-    if (model) published.push({ id, name: model.name, family: model.family, selected: selectedSet.has(id) });
+    if (!model) continue;
+    const selected = selectedSet.has(id);
+    published.push({ id, name: model.name, family: model.family, selected });
+    if (!selected || model.family !== "gemini") continue;
+    const base = geminiBaseForTier(id);
+    // 以过滤前的目录为准，不能把禁用、内部或仅支持精确调用的历史型号重新展示出来。
+    if (base && !entries[base]) missingBases.add(base);
+  }
+  // Antigravity ACP 会合并同系列档位。仅追加展示项，让 Kettu 匹配完整 ID；
+  // 若写入 routable，精确匹配会绕过账号的默认档位和显式 effort 选择。
+  for (const id of missingBases) {
+    published.push({ id, name: id, family: "gemini", selected: false });
   }
 
   return {
