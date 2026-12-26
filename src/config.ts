@@ -13,7 +13,10 @@ export const ANTIGRAVITY_CALLER_ALIASES = [
   "antigravity",
   "agy",
   "antigravity-cli",
+  "antigravity-desktop",
   "antigravity-app",
+  "agy-cli",
+  "agy-desktop",
   "agy-app",
   "antigravity-client",
 ] as const;

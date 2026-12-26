@@ -84,7 +84,8 @@ function selectableIds(catalog: AccountCatalog): Set<string> {
   const set = new Set<string>();
   if (Array.isArray(catalog.published)) {
     for (const entry of catalog.published) {
-      if (entry && typeof entry.id === "string") set.add(entry.id);
+      // 补充展示的角色仅支持精确 ID，不参与默认档位或别名推断。
+      if (entry?.selected && typeof entry.id === "string") set.add(entry.id);
     }
   }
   return set;

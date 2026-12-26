@@ -330,6 +330,33 @@ function isAccountLimit(text: string): boolean {
   }
 }
 
+// 上游错误常包含原始输入。只输出已知字段的固定提示，不回显请求、账号或原始报错。
+function invalidRequestHint(text: string): string {
+  try {
+    const error = JSON.parse(text)?.error;
+    const fields: string[] = [];
+    if (typeof error?.message === "string") fields.push(error.message);
+    if (Array.isArray(error?.details)) {
+      for (const detail of error.details) {
+        if (!Array.isArray(detail?.fieldViolations)) continue;
+        for (const item of detail.fieldViolations) {
+          if (typeof item?.field === "string") fields.push(item.field);
+        }
+      }
+    }
+    const reason = fields.join(" ");
+    if (/thinking[ _]?(?:config|budget|level)|include[ _]?thoughts/i.test(reason)) return "思考参数 thinkingConfig";
+    if (/thought[ _]?signature/i.test(reason)) return "工具签名 thoughtSignature";
+    if (/function[ _]?declarations?|tool[ _]?config/i.test(reason)) return "工具定义 tools";
+    if (/\bcontents(?:\.|\[|\b)/i.test(reason)) return "消息格式 contents";
+    if (/\b(?:invalid|unsupported|unknown) model\b|\bmodel (?:is )?(?:invalid|not supported|not found)\b/i.test(reason) ||
+        fields.some(field => field === "model" || field === "request.model")) return "模型参数 model";
+  } catch {
+    // 非 JSON 错误使用通用提示。
+  }
+  return "";
+}
+
 async function buildUpstreamErrorResponse(upstream: Response, now: number, timeoutMs: number, signal?: AbortSignal): Promise<Response> {
   const status = upstream.status;
   if (status >= 300 && status < 400) {
@@ -367,7 +394,8 @@ async function buildUpstreamErrorResponse(upstream: Response, now: number, timeo
     }
   } else if (status === 400) {
     code = "invalid_request";
-    message = "上游拒绝请求 invalid request";
+    const hint = body.complete ? invalidRequestHint(text) : "";
+    message = hint ? `上游拒绝请求：${hint}（400）` : "上游拒绝请求 invalid request";
   } else if (status === 401) {
     code = "authentication_failed";
     message = "上游认证失败 authentication failed";
@@ -1095,7 +1123,7 @@ export const OmniGravityPlugin = async (input: MagpiePluginInput = {}, options?:
           return errorResponse(
             403,
             "caller_not_allowed",
-            "仅允许 Antigravity 客户端请求 caller not allowed (antigravity only)",
+            "调用方不在 OMNIGRAVITY_ALLOWED_CALLERS 白名单中 caller not allowed",
           );
         }
       }
@@ -1132,8 +1160,8 @@ export const OmniGravityPlugin = async (input: MagpiePluginInput = {}, options?:
         if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
           return errorResponse(400, "invalid_request", "请求体无效 invalid request body");
         }
-        // 与 OmniProxy 一致：Antigravity 客户端会带 Google 订阅适配器不接受的字段，转发前剥离。
-        if (isAntigravityCallerName(caller)) {
+        // 导入模式按上游协议处理，而非依赖可能缺失的客户端标记。显式白名单已在前面校验。
+        if (compat || isAntigravityCallerName(caller)) {
           const record = parsed as Record<string, unknown>;
           delete record.service_tier;
           delete record.metadata;

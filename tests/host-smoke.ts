@@ -85,6 +85,32 @@ async function run(restart: boolean, previousB?: string, webImport = false) {
       check(row?.importable, "宿主识别文件导入");
       check(row.icon?.startsWith("data:image/svg+xml,") && decodeURIComponent(row.icon).includes("<svg "), "内嵌图标");
       if (restart) check(row.accounts[0]?.accountId === "mock@example.test", "旧账号续期后显示邮箱");
+      if (restart) {
+        // 复用已续期的模拟账号，按 Magpie provider/test 的 Chat 载荷走完整宿主链路。
+        const probeModel = "gemini-4-neon-high";
+        const role = "gemini-pro-orchestrator-neon";
+        const info = await rpc("check", { provider, account: provider });
+        check(info.models.includes(role) && !info.models.includes("gemini-pro-orchestrator-carbon"),
+          "只发布当前账号可见的编排型号");
+        const request = { model: probeModel, messages: [{ role: "user", content: "hi" }], max_tokens: 16 };
+        for (const caller of ["", "agy", "antigravity"]) {
+          const headers = caller ? { "x-magpie-caller-agent": caller } : { "x-magpie-fallback": "1" };
+          const payload = caller ? { ...request, metadata: {}, store: false, service_tier: "auto", stream: true } : request;
+          const result = await rpc("fetch", {
+            ...common, model: probeModel, account: provider, headers,
+            body: Buffer.from(JSON.stringify(payload)).toString("base64"),
+          });
+          check(result.status === 200 && result.body.includes("probe-ok") &&
+            (!caller || result.body.includes("[DONE]")), `模型测试与客户端：${caller || "Magpie"}`);
+        }
+        const routed = await rpc("fetch", {
+          ...common, model: role, account: provider,
+          body: Buffer.from(JSON.stringify({ ...request, model: role })).toString("base64"),
+        });
+        check(routed.status === 200 && JSON.parse(routed.body).choices[0].message.content === role,
+          "编排型号原样转发，不替换为普通 Neon");
+        console.log("Magpie 模型测试、CLI/桌面流式请求和编排型号路由通过（模拟上游）");
+      }
       const start = await rpc("authorize", { provider, method: 0, account: "new" });
       check(start.ok && start.method === "auto" && !start.url && start.instructions.includes("从文件导入"), "首屏不跳转 OAuth");
       await rpc("cancelAuthorization", { session: start.session });
@@ -156,7 +182,7 @@ try {
   // 只替换上游传输，使用未经修改的宿主及真实插件入口，不加载用户配置或访问 Google。
   mkdirSync(join(dir, "web"), { mode: 0o700 });
   writeFileSync(join(dir, "mock-google.js"), `
-    globalThis.fetch = async (input) => {
+    globalThis.fetch = async (input, init) => {
       const url = String(input.url ?? input);
       if (url === "https://oauth2.googleapis.com/token")
         return Response.json({access_token:"fake-access-renewed", expires_in:3600,
@@ -165,6 +191,25 @@ try {
         return Response.json({id:"mock-subject", email:"mock@example.test", verified_email:true});
       if (url === "https://cloudcode-pa.googleapis.com/v1internal:loadCodeAssist")
         return Response.json({cloudaicompanionProject:"mock-project"});
+      const base = "https://daily-cloudcode-pa.googleapis.com/v1internal:";
+      const model = "gemini-4-neon-high";
+      const role = "gemini-pro-orchestrator-neon";
+      if (url === base + "retrieveUserQuotaSummary") return Response.json({groups:[]});
+      if (url === base + "fetchAvailableModels")
+        return Response.json({
+          models:{[model]:{displayName:"Mock Neon"}, [role]:{}, "gemini-pro-orchestrator-carbon":{disabled:true}},
+          agentModelSorts:[{groups:[{modelIds:[model]}]}],
+        });
+      if (url === base + "generateContent" || url === base + "streamGenerateContent?alt=sse") {
+        const body = JSON.parse(init.body);
+        if (![model, role].includes(body.model) || body.project !== "mock-project" || body.request.generationConfig?.thinkingConfig ||
+            body.request.contents[0]?.parts[0]?.text !== "hi") return new Response(null, {status:400});
+        const text = body.model === role ? role : "probe-ok";
+        const reply = {response:{candidates:[{content:{parts:[{text}]},finishReason:"STOP"}]}};
+        return url.endsWith("alt=sse")
+          ? new Response("data: " + JSON.stringify(reply) + "\\n\\ndata: [DONE]\\n\\n", {headers:{"content-type":"text/event-stream"}})
+          : Response.json(reply);
+      }
       throw Error("非预期外联");
     };
   `);

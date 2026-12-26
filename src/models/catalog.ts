@@ -26,6 +26,15 @@ const MAX_SORTS = 32;
 const MAX_GROUPS = 64;
 const MAX_IDS_PER_GROUP = 1000;
 
+// 编排角色可能只出现在 models 中。这里只定义已知角色的备用名称，不生成上游未返回的型号。
+const ORCHESTRATOR_NAMES = new Map([
+  ["gemini-pro-orchestrator", "Orchestrator"],
+  ["gemini-pro-orchestrator-neon", "Orchestrator (Neon)"],
+  ["gemini-pro-orchestrator-carbon", "Orchestrator (Carbon)"],
+  ["gemini-pro-orchestrator-argon", "Orchestrator (Argon)"],
+  ["gemini-pro-orchestrator-g1-pro", "Orchestrator (Argon · G1 Pro)"],
+]);
+
 function invalid(message: string): never {
   throw failure("invalid_response", 502, `模型目录无效 invalid catalog: ${message}`);
 }
@@ -38,14 +47,12 @@ function isValidModelId(id: string): boolean {
   return MODEL_ID_PATTERN.test(id);
 }
 
-function isChatModel(id: string, entry: Record<string, unknown>, _selected: boolean): boolean {
-  if (entry.isInternal === true || entry.disabled === true) return false;
+function isChatModel(id: string, entry: Record<string, unknown>): boolean {
+  if ((entry.isInternal !== undefined && entry.isInternal !== false) ||
+      (entry.disabled !== undefined && entry.disabled !== false)) return false;
   if (id.includes("embedding") || id.includes("tts") || id.includes("-image")) return false;
   if (/(^|[-_])(unknown|alien|completion|complete)([-_]|$)/i.test(id)) return false;
   if (id === "chat_completion" || id === "tab_complete") return false;
-  if (id.startsWith("gemini-")) return true;
-  if (id.startsWith("claude-")) return true;
-  if (id.startsWith("gpt-oss-")) return true;
   return true;
 }
 
@@ -72,7 +79,7 @@ export function parseAvailableModels(raw: unknown, options: ParseCatalogOptions 
 
   const selectedOrder: string[] = [];
   const selectedSet = new Set<string>();
-    if (raw.agentModelSorts !== undefined) {
+  if (raw.agentModelSorts !== undefined) {
     if (!Array.isArray(raw.agentModelSorts)) invalid("agentModelSorts is not an array");
     if (raw.agentModelSorts.length > MAX_SORTS) invalid("too many agentModelSorts");
     for (const sort of raw.agentModelSorts) {
@@ -95,27 +102,25 @@ export function parseAvailableModels(raw: unknown, options: ParseCatalogOptions 
     }
   }
 
-  const published: PublishedModel[] = [];
-  const publishedSet = new Set<string>();
-  for (const id of selectedOrder) {
-    const entry = entries[id];
-    if (!isChatModel(id, entry, true)) continue;
-    const rawName = typeof entry.displayName === "string" ? entry.displayName.trim() : "";
-    const name = rawName.length > 0 ? rawName : id;
-    published.push({ id, name, family: familyOf(id), selected: true });
-    publishedSet.add(id);
-  }
-
   const routable: Record<string, RoutableModel> = Object.create(null);
+  const publishedOrder = [...selectedOrder];
   for (const id of modelIds) {
     const entry = entries[id];
     const family = familyOf(id);
     const selected = selectedSet.has(id);
-    if (!isChatModel(id, entry, selected)) continue;
+    if (!isChatModel(id, entry)) continue;
     if (!selected && family !== "gemini") continue;
     const rawName = typeof entry.displayName === "string" ? entry.displayName.trim() : "";
-    const name = rawName.length > 0 ? rawName : id;
+    const role = ORCHESTRATOR_NAMES.get(id);
+    const name = rawName && rawName !== id ? rawName : role ?? id;
     routable[id] = { id, name, family };
+    if (role && !selected) publishedOrder.push(id);
+  }
+
+  const published: PublishedModel[] = [];
+  for (const id of publishedOrder) {
+    const model = routable[id];
+    if (model) published.push({ id, name: model.name, family: model.family, selected: selectedSet.has(id) });
   }
 
   return {

@@ -120,6 +120,35 @@ test("M01 refreshes catalogs per account/project and isolates callable models wh
   expect(host.upstream.generateCalls.length).toBe(generateBefore);
 });
 
+test("编排型号按账号补充，保持官方排序、名称与原始 ID，不发布普通历史型号或内部角色", () => {
+  const neon = "gemini-pro-orchestrator-neon";
+  const carbon = "gemini-pro-orchestrator-carbon";
+  const argon = "gemini-pro-orchestrator-argon";
+  const base = "gemini-pro-orchestrator";
+  const a = parseAvailableModels(availableModelsRaw(
+    [neon, carbon, base, "gemini-4-neon-high", "gemini-flash-worker-agy", "gemini-pro-orchestrator-test"],
+    {
+      selectedIds: ["gemini-4-neon-high", carbon, carbon],
+      displayNames: { [carbon]: "Orchestrator (Carbon Preview)" },
+      internal: [argon],
+      disabled: ["gemini-pro-orchestrator-g1-pro"],
+    },
+  ), { accountId: "A", authVersion: "v1" });
+  const b = parseAvailableModels(availableModelsRaw([argon, "gemini-4-carbon-high"], { sorts: [] }),
+    { accountId: "B", authVersion: "v1" });
+  const store = new CatalogStore([a, b]);
+  const models = store.publishForAccount("A", "v1");
+  expect(Object.keys(models)).toEqual(["gemini-4-neon-high", carbon, neon, base]);
+  expect(models[carbon].name).toBe("Orchestrator (Carbon Preview)");
+  expect(models[neon].name).toBe("Orchestrator (Neon)");
+  expect(models[base].name).toBe("Orchestrator");
+  expect(a.published.map(entry => entry.selected)).toEqual([true, true, false, false]);
+  expect(Object.keys(store.publishForAccount("B", "v1"))).toEqual([argon]);
+  expect(resolveModelForAccount(a, { model: neon }).upstreamModel).toBe(neon);
+  expectPluginFailure(() => resolveModelForAccount(a, { model: argon }), "model_unavailable");
+  expectPluginFailure(() => resolveModelForAccount(b, { model: carbon }), "model_unavailable");
+});
+
 test("M02 publishes only supported selected chat models once, using ID for missing names without guessing capabilities", () => {
   const raw = {
     models: {

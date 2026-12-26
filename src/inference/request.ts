@@ -339,6 +339,8 @@ function modelFamilyOf(model: string): ModelFamily {
 
 function generationOf(model: string): number {
   const name = model.toLowerCase();
+  // 目录同时使用 gemini-helium 和 gemini-4-helium；两者只接受档位，不接受 2.5 的预算。
+  if (/^gemini-helium(?:-|$)/.test(name)) return 4;
   const index = name.indexOf("gemini-");
   if (index < 0) return 0;
   const rest = name.slice(index + "gemini-".length);
@@ -684,10 +686,13 @@ export function buildGenerateRequest(input: BuildRequestInput): UpstreamGenerate
   if (request.stop !== undefined) {
     generationConfig.stopSequences = Array.isArray(request.stop) ? [...request.stop] : [request.stop];
   }
-  const effortLevel =
-    effortSuffixOf(input.upstreamModel) ??
-    input.effort ??
-    (typeof request.reasoning_effort === "string" ? request.reasoning_effort : "");
+  // Magpie 测试和普通文本请求只选具体型号，并未要求额外思考参数。
+  // 已带档位的 Gemini 4 保留完整型号；工具请求和显式推理请求仍以型号档位为准。
+  const variant = effortSuffixOf(input.upstreamModel);
+  const explicit = typeof request.reasoning_effort === "string" ? request.reasoning_effort.trim() : "";
+  const useVariantOnly = compat && family === "gemini" && generationOf(input.upstreamModel) === 4 &&
+    variant && !explicit && !tools.length && !calls.size;
+  const effortLevel = useVariantOnly ? "" : variant ?? input.effort ?? explicit;
   const thinking = thinkingOptions(effortLevel, input.upstreamModel, family, maxTokens);
   if (thinking) {
     generationConfig.thinkingConfig = thinking;

@@ -43,11 +43,23 @@ docker restart <container>
 
 导出文件包含令牌与客户端配置，导入后应删除。凭据在 `/config/magpie/plugin-auth.json` 中以 AES-256-GCM 封套保存；access token 过期时，插件使用凭据内的 `clientId/clientSecret` 自动续期。不要与 OmniProxy 同时刷新同一账号，除非确认刷新令牌可重复使用。
 
-### 仅允许 Antigravity 客户端调用
+### Orchestrator 编排型号（0.1.3 起）
+
+更新插件后，在 Magpie 的 OmniGravity 供应商页面重新获取模型，搜索 `Orchestrator`。插件保留上游推荐顺序，并从当前账号的完整目录补充 `gemini-pro-orchestrator` 以及 `-neon`、`-carbon`、`-argon`、`-g1-pro` 变体。仅展示上游已返回且未标记为内部或禁用的条目。默认 ID 不会拆成多个虚构型号，也不会改写为普通 Gemini。
+
+模型可见仅表示账号目录包含该 ID，不保证上游接受聊天请求或提供 Antigravity 原生的多代理编排功能。
+
+### Magpie 模型测试与 Antigravity 客户端
+
+默认无需设置 `OMNIGRAVITY_ALLOWED_CALLERS`，Magpie 的模型测试、Antigravity CLI、Desktop 和其他已获网关授权的客户端都可调用。若需要在同一实例测试并使用多个客户端，请保持该变量未设置。Magpie 的内置测试可能没有调用方标记，显式启用白名单后会被拒绝。
 
 设置 `OMNIGRAVITY_ALLOWED_CALLERS=antigravity` 后，插件只接受 Magpie 标记为 Antigravity 的请求（Antigravity 桌面端 `antigravity/hub/...`、agy CLI，以及 `agy` 标记），其他客户端或没有调用方标记的请求返回 `403 caller_not_allowed`。该判断来自 Magpie 根据 User-Agent 或网关密钥名对调用方的识别，可被伪造，不能替代网关密钥、模型限制或网络隔离。不设置该变量时不限制调用方。
 
-导入模式按 OmniProxy 的 Antigravity 适配对齐：剥离 Antigravity 客户端的 `service_tier`/`metadata`/`store`，按模型族下发 `thinkingConfig`、工具 schema 字段、`tool_choice` 与 `maxOutputTokens`，工具结果使用 `{"result": ...}`，并在历史消息中修复未应答工具调用、合并相邻同角色回合；工具调用签名优先回显、其次从缓存恢复，缺失时回退为 `skip_thought_signature_validator`。
+导入模式不依赖调用方标记来剥离 `service_tier`/`metadata`/`store`。Gemini 4 的普通文本请求若已选带档位的型号且未显式请求推理，就只发送该型号；工具调用或显式推理仍按型号档位设置 `thinkingLevel`。`gemini-helium-*` 与 `gemini-4-helium-*` 均按 Gemini 4 处理。
+
+工具适配按模型族设置 schema 字段、`tool_choice` 与 `maxOutputTokens`，工具结果使用 `{"result": ...}`，并在历史消息中修复未应答工具调用、合并相邻同角色回合；工具调用签名优先回显、其次从缓存恢复，缺失时回退为 `skip_thought_signature_validator`。
+
+`400 上游拒绝请求` 与本地白名单的 `403 caller_not_allowed` 不同。上游明确指出问题字段时，插件会返回 `thinkingConfig`、`contents` 等固定提示，不显示原始错误正文，也不会自动更换账号或重试。排查时先单测一个失败型号，记录状态码和提示即可。
 
 ## 验证
 

@@ -290,7 +290,8 @@ test("J06 accepts the whole Antigravity family (desktop app and CLI aliases) und
       metadata: { trace: "x" },
       store: false,
     };
-    for (const caller of ["antigravity", "agy", "antigravity-cli", "antigravity-app", "antigravity-client"]) {
+    for (const caller of ["antigravity", "agy", "antigravity-cli", "antigravity-app", "antigravity-client",
+      "antigravity-desktop", "agy-cli", "agy-desktop"]) {
       const response = await host.chat("A", request, { headers: { "x-magpie-caller-agent": caller } });
       expect(response.status).toBe(200);
       const envelopeText = JSON.stringify(host.upstream.generateCalls.at(-1)?.envelope);
@@ -303,4 +304,77 @@ test("J06 accepts the whole Antigravity family (desktop app and CLI aliases) und
     if (saved === undefined) delete process.env.OMNIGRAVITY_ALLOWED_CALLERS;
     else process.env.OMNIGRAVITY_ALLOWED_CALLERS = saved;
   }
+});
+
+test("J07 Magpie 无调用方探测：15 个 Gemini 档位保留原型号，不额外指定思考参数", async () => {
+  const host = await createFakeHost({ accounts: [accountSeed("A")], runtime: { antigravityCompat: true } });
+  const models = ["gemini-4-neon", "gemini-4-carbon", "gemini-4-hydrogen", "gemini-helium"].flatMap(
+    base => (base.endsWith("carbon") ? ["low", "medium", "high"] : ["low", "medium", "high", "xhigh"])
+      .map(level => `${base}-${level}`),
+  );
+  host.upstream.setModelsResponse("A", availableModelsRaw(models));
+  for (const model of models) {
+    const response = await host.chat("A", {
+      model, messages: [{ role: "user", content: "hi" }], max_tokens: 16,
+    }, { sessionID: "", headers: { "x-magpie-fallback": "1" } });
+    expect(response.status).toBe(200);
+    const sent = host.upstream.generateCalls.at(-1)!;
+    expect(sent.envelope?.model).toBe(model);
+    expect(sent.request?.generationConfig).toBeUndefined();
+  }
+  expect(host.upstream.generateCalls).toHaveLength(15);
+});
+
+test("J08 导入模式不依赖调用方标记，Helium 按 Gemini 4 档位处理而不发预算", async () => {
+  const host = await createFakeHost({ accounts: [accountSeed("A")], runtime: { antigravityCompat: true } });
+  host.upstream.setModelsResponse("A", availableModelsRaw(["gemini-helium-medium"]));
+  for (const caller of ["", "agy", "antigravity-desktop", "other"]) {
+    const response = await host.chat("A", {
+      model: "gemini-helium-medium", messages: [{ role: "user", content: "hi" }],
+      reasoning_effort: "low", service_tier: "auto", metadata: { trace: "mock-trace" }, store: false,
+      stream: true, stream_options: { include_usage: true },
+    }, { sessionID: "", headers: caller ? { "x-magpie-caller-agent": caller } : {} });
+    expect(response.status).toBe(200);
+    expect(await response.text()).toContain("[DONE]");
+    const sent = host.upstream.generateCalls.at(-1)!;
+    expect(sent.request?.generationConfig).toEqual({
+      thinkingConfig: { includeThoughts: true, thinkingLevel: "medium" },
+    });
+    expect(JSON.stringify(sent.envelope)).not.toContain("mock-trace");
+  }
+  const tools = build({ tools: [WEATHER_TOOL] }, "gemini-helium-xhigh", { antigravityCompat: true });
+  expect((tools.envelope.request as any).generationConfig.thinkingConfig.thinkingLevel).toBe("xhigh");
+});
+
+test("J09 上游 400 仅返回安全的字段分类，不重试、不回显原文", async () => {
+  const host = await createFakeHost({ accounts: [accountSeed("A")], runtime: { antigravityCompat: true } });
+  const request = { model: "gemini-helium-high", messages: [{ role: "user", content: "hi" }] };
+  for (const [message, hint] of [
+    ["Thinking budget is not supported for this model.", "thinkingConfig"],
+    ["Invalid value at 'request.generation_config.thinking_config.thinking_level'", "thinkingConfig"],
+    ["Invalid value at 'request.contents[0].parts'", "contents"],
+    ["Request is not valid for this model.", "invalid request"],
+    ["Request contains an invalid argument.", "invalid request"],
+  ]) {
+    host.upstream.setGenerateHandler("A", () => jsonResponse({
+      error: { status: "INVALID_ARGUMENT", message: `${message} private-sentinel` },
+    }, 400));
+    const before = host.upstream.generateCalls.length;
+    const response = await host.chat("A", request);
+    expect(response.status).toBe(400);
+    const text = await response.text();
+    expect(text).toContain(hint);
+    expect(text).not.toContain("private-sentinel");
+    expect(host.upstream.generateCalls).toHaveLength(before + 1);
+  }
+  host.upstream.setGenerateHandler("A", () => jsonResponse({
+    error: { status: "INVALID_ARGUMENT", details: [{ fieldViolations: [
+      { field: "request.generationConfig.thinkingConfig", description: "private-sentinel" },
+    ] }] },
+  }, 400));
+  const detailed = await host.chat("A", request);
+  expect(detailed.status).toBe(400);
+  const details = await detailed.text();
+  expect(details).toContain("thinkingConfig");
+  expect(details).not.toContain("private-sentinel");
 });
