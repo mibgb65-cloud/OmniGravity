@@ -8,7 +8,7 @@ import { createCredentialVault } from "./auth/credentials";
 import type { CredentialVault } from "./auth/credentials";
 import { CredentialEnvelope } from "./auth/envelope";
 import { offlineRuntime } from "./host/offline";
-import { importedRuntime } from "./host/imported";
+import { importedRuntime, waitForFileImport } from "./host/imported";
 import { HostSessions } from "./host/sessions";
 import { startLoopbackAuthorization, refreshOAuthToken, planForTier } from "./auth/oauth";
 import type { ExistingAuthorization } from "./auth/oauth";
@@ -798,13 +798,7 @@ export const OmniGravityPlugin = async (input: MagpiePluginInput = {}, options?:
     ctx?: { signal?: AbortSignal; account?: AuthRecord },
   ): Promise<AuthorizationSession> => {
     checkReady();
-    if (imported) {
-      throw failure(
-        "authorization_blocked",
-        403,
-        "导入模式不提供 OAuth 登录，请使用账号导入 magpie accounts import omnigravity <导出文件>",
-      );
-    }
+    if (imported) return waitForFileImport(runtime.oauthTimeoutMs);
     ensureAppAuthorized();
     const previous = activeSession;
     if (previous) {
@@ -877,23 +871,36 @@ export const OmniGravityPlugin = async (input: MagpiePluginInput = {}, options?:
   ): Promise<AuthCallbackResult[]> => {
     checkReady();
     ensureAppAuthorized();
-    const files = (Array.isArray(texts) ? texts : []).filter(
-      (text): text is string => typeof text === "string" && text.trim().length > 0,
-    );
-    if (files.length === 0) {
+    if (!Array.isArray(texts) || texts.length === 0) {
       return [{ type: "failed", error: "没有可导入的内容 empty import", code: "invalid_import" }];
     }
+    if (texts.length > 100) {
+      return [{ type: "failed", error: "一次最多导入 100 个文件", code: "invalid_import" }];
+    }
+    // 宿主只保存前 100 个结果。在任何外联前检查整个批次，避免刷新后丢失账号。
+    const batch: (Record<string, unknown>[] | AuthCallbackResult)[] = [];
+    let count = 0;
+    for (const text of texts) {
+      try {
+        const entries = parseImportEntries(text);
+        batch.push(entries);
+        count += entries.length;
+      } catch (error) {
+        batch.push(importFailure(error));
+        count++;
+      }
+      if (count > 100) {
+        return [{ type: "failed", error: "一次最多导入 100 个账号，请分批导入", code: "invalid_import" }];
+      }
+    }
     const results: AuthCallbackResult[] = [];
-    for (const text of files.slice(0, 100)) {
+    for (const entries of batch) {
       if (ctx?.signal?.aborted) {
         results.push({ type: "failed", error: "导入已取消 (cancelled)", code: "cancelled", cancelled: true });
         break;
       }
-      let entries: Record<string, unknown>[];
-      try {
-        entries = parseImportEntries(text);
-      } catch (error) {
-        results.push(importFailure(error));
+      if (!Array.isArray(entries)) {
+        results.push(entries);
         continue;
       }
       for (const raw of entries) {
@@ -1295,13 +1302,13 @@ export const OmniGravityPlugin = async (input: MagpiePluginInput = {}, options?:
       methods: [
         {
           type: "oauth",
-          label: "Google",
+          label: imported ? "导入 Google 账号 JSON" : "Google",
           authorize,
         },
       ],
       refresh: refreshAuth,
       import: importHook,
-      importFrom: "OmniProxy 导出的 Google 账号 JSON（含 clientId/clientSecret/tokens）",
+      importFrom: "选择或粘贴 OmniProxy 导出的 Google 账号 JSON。导入时会向 Google 验证账号和项目，请仅在可信的 Magpie 实例中操作。",
       keepAlive: true,
       refreshLead: 5 * 60 * 1000,
       loader: loaderHook,

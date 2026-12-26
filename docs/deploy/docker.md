@@ -1,5 +1,7 @@
 # OmniGravity：Magpie Docker 隔离安装与验证
 
+当前基线的 Docker 自动验收仅离线模拟，不代表生产可用。原生 Magpie 网页安装可在未设置任何模式和密钥变量时使用自动密钥（见 README）；容器部署建议继续使用独立只读密钥卷，避免密钥与账号文件同时进入配置备份。
+
 当前可用方式为**导入 Google 登录信息**（`OMNIGRAVITY_MODE=imported`，见第 6 节），由插件按固定官方端点访问真实 Google 上游。插件不提供 OAuth 授权码登录，也不接受其他来源的登录信息。第 2–5 节的隔离模拟流程仅用于离线测试与回归验证，模拟测试禁止使用真实账号、生产凭据、生产卷或生产 VPS；真实导入模式会进行 Google 外联，请自行确认账号授权与 Google 条款风险。以下测试命令只用于本机独立测试环境。
 
 ## 1. 确认版本，安装 Docker
@@ -44,7 +46,7 @@ npm run test:docker
 
 模拟登录只解析 `https://offline.invalid/auth` 的临时地址，不访问该域名。脚本取本次 `redirect_uri`、`state`，给回环地址加模拟 code `offline-A` 或 `offline-B`，经 CLI 标准输入回填。Magpie 在容器内访问自己的 `127.0.0.1` 随机端口；插件检查路径、状态、重复参数及取消/超时。不要把授权 URL、回调、代码、令牌或私有正文发到聊天、日志或工单。
 
-第 3 节仅描述隔离模拟模式的 OAuth 回环测试。**真实使用只接受导入 Google 登录信息**：没有 OAuth 授权码登录，导入模式的 `authorize` 返回 `authorization_blocked`。若未来开放真实 OAuth 登录，仍需独立 OAuth 应用、对应内部接口许可、已授权订阅账号及 `cloud-platform`、`userinfo.email`、`userinfo.profile` 范围；公开 OAuth 范围不等于内部 API 授权。上游可能调整协议或限制账号。
+第 3 节仅描述隔离模拟模式的 OAuth 回环测试。**真实使用只接受导入 Google 登录信息**：没有 OAuth 授权码登录，导入模式的 `authorize` 仅等待用户选择「改为从文件导入…」，由 `auth.import` 验证账号。若未来开放真实 OAuth 登录，仍需独立 OAuth 应用、对应内部接口许可、已授权订阅账号及 `cloud-platform`、`userinfo.email`、`userinfo.profile` 范围；公开 OAuth 范围不等于内部 API 授权。上游可能调整协议或限制账号。
 
 逐个登录，首账号在 `omnigravity`，其他账号使用 `omnigravity#…`；同主体合并，指名重登用 `--account <账号>`。不要并发登录或让多个 Magpie 实例共享卷。通过 Magpie 管理面板逐账号退出，整供应商退出命令可能影响全部账号。`/magpie provider refresh omnigravity` 只刷新模型目录，不会触发专门的 OAuth 强制刷新；OAuth 由宿主按到期时间调 `auth.refresh`。测试通过模拟生成返回的账号和凭据代次验证，不能靠目录刷新成功来判断。
 

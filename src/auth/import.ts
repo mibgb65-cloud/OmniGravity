@@ -88,15 +88,18 @@ export function parseImportedCredential(raw: Record<string, unknown>): ImportedC
 
 // 接受 OmniProxy 导出脚本的 {accounts:[...]}、单个账号对象、{account:{...}} 或对象数组。
 export function parseImportEntries(text: string): Record<string, unknown>[] {
+  if (typeof text !== "string" || Buffer.byteLength(text, "utf8") > MAX_JSON_BYTES) {
+    throw failure("invalid_import", 400, "导入内容必须是单个不超过 1 MiB 的 JSON 文件");
+  }
   let parsed: unknown;
   try {
-    parsed = JSON.parse(text);
+    parsed = JSON.parse(text.replace(/^\uFEFF/, ""));
   } catch {
     throw failure("invalid_import", 400, "导入文件不是合法 JSON invalid import JSON");
   }
-  const list: unknown[] = [];
+  let list: unknown[];
   if (Array.isArray(parsed)) {
-    list.push(...parsed);
+    list = parsed;
   } else if (isPlainObject(parsed) && Array.isArray(parsed.accounts)) {
     if (parsed.format !== undefined && parsed.format !== IMPORT_FORMAT) {
       throw failure("invalid_import", 400, "不支持的导入格式 unsupported import format");
@@ -104,11 +107,11 @@ export function parseImportEntries(text: string): Record<string, unknown>[] {
     if (parsed.version !== undefined && parsed.version !== IMPORT_VERSION) {
       throw failure("invalid_import", 400, "不支持的导入版本 unsupported import version");
     }
-    list.push(...parsed.accounts);
+    list = parsed.accounts;
   } else if (isPlainObject(parsed) && isPlainObject(parsed.account)) {
-    list.push(parsed.account);
+    list = [parsed.account];
   } else if (isPlainObject(parsed)) {
-    list.push(parsed);
+    list = [parsed];
   } else {
     throw failure("invalid_import", 400, "导入文件格式无效 invalid import file");
   }

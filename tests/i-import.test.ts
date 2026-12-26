@@ -1,9 +1,10 @@
 import { test, expect } from "bun:test";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { randomBytes } from "node:crypto";
 import { importedRuntime } from "../src/host/imported";
+import type { AuthorizationSession } from "../src/types";
 import { CredentialEnvelope } from "../src/auth/envelope";
 import { createFakeHost } from "./helpers/fake_host";
 import { createRealShapeHost } from "./helpers/real_host";
@@ -39,7 +40,7 @@ function exportPayload(seed: ReturnType<typeof accountSeed>, overrides: Record<s
   };
 }
 
-test("I01 imported mode requires explicit mode and 32-byte key, blocks OAuth login and exposes import", async () => {
+test("I01 explicitly configured import requires a 32-byte key, blocks OAuth and exposes import", async () => {
   const dir = mkdtempSync(join(tmpdir(), "og-import-"));
   const key = join(dir, "key");
   const shortKey = join(dir, "short");
@@ -84,15 +85,68 @@ test("I01 imported mode requires explicit mode and 32-byte key, blocks OAuth log
     expect(real.plugin.auth?.importFrom).toContain("OmniProxy");
     const method = real.plugin.auth?.methods.find((candidate) => candidate.type === "oauth");
     expect(method).toBeDefined();
-    await expect((method!.authorize as (a: unknown, b: unknown) => Promise<unknown>)({}, {})).rejects.toMatchObject({
-      code: "authorization_blocked",
-    });
+    const session = await (method!.authorize as () => Promise<AuthorizationSession>)();
+    expect(session.url).toBe("");
+    expect(session.instructions).toContain("从文件导入");
+    const cancel = new AbortController();
+    const waiting = session.callback(undefined, { signal: cancel.signal });
+    cancel.abort();
+    expect(await waiting).toMatchObject({ type: "failed", cancelled: true });
   } finally {
     restoreEnv("OMNIGRAVITY_MODE", saved.mode);
     restoreEnv("OMNIGRAVITY_KEY_FILE", saved.key);
     restoreEnv("OMNIGRAVITY_OFFLINE_KEY_FILE", saved.offlineKey);
     rmSync(dir, { recursive: true, force: true });
   }
+});
+
+test("native install reuses its key, never replaces damaged keys or falls back from explicit modes", async () => {
+  const cwd = process.cwd();
+  const dir = mkdtempSync(join(tmpdir(), "og-native-"));
+  const vars = ["OMNIGRAVITY_MODE", "OMNIGRAVITY_KEY_FILE", "OMNIGRAVITY_OFFLINE_KEY_FILE"];
+  const saved = vars.map(name => process.env[name]);
+  try {
+    for (const name of vars) delete process.env[name];
+    const { input } = await createRealShapeHost();
+    const native = { ...input, directory: dir, worktree: dir, project: { id: "magpie", worktree: dir } };
+    const file = join(dir, "omnigravity-private", "key");
+    expect(importedRuntime(native)).toBeUndefined();
+    process.chdir(dir);
+    for (const mode of ["isolated-mock", "imported", "unknown"]) {
+      process.env.OMNIGRAVITY_MODE = mode;
+      expect(importedRuntime(native)).toBeUndefined();
+    }
+    delete process.env.OMNIGRAVITY_MODE;
+    expect(existsSync(file)).toBe(false);
+    expect(importedRuntime(native)?.secretStore).toBeInstanceOf(CredentialEnvelope);
+    const key = readFileSync(file);
+    expect(key.length).toBe(32);
+    expect(importedRuntime(native)?.secretStore).toBeInstanceOf(CredentialEnvelope);
+    expect(readFileSync(file).equals(key)).toBe(true);
+    writeFileSync(file, "broken");
+    expect(importedRuntime(native)).toBeUndefined();
+    expect(readFileSync(file, "utf8")).toBe("broken");
+    rmSync(file);
+    expect(importedRuntime(native)).toBeUndefined();
+    expect(existsSync(file)).toBe(false);
+  } finally {
+    process.chdir(cwd);
+    vars.forEach((name, index) => restoreEnv(name, saved[index]));
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("web import rejects oversized JSON and over-limit batches before contacting Google", async () => {
+  const seed = accountSeed("A");
+  const host = await createFakeHost({ accounts: [seed] });
+  const run = host.plugin.auth!.import!;
+  const account = exportPayload(seed).accounts[0];
+  const tooMany = await run([JSON.stringify(Array(100).fill(account)), JSON.stringify(account)]);
+  expect(tooMany).toMatchObject([{ type: "failed", code: "invalid_import" }]);
+  expect(await run([" ".repeat(1024 * 1024) + JSON.stringify(account)])).toMatchObject([
+    { type: "failed", code: "invalid_import" },
+  ]);
+  expect(await run(["\uFEFF" + JSON.stringify(account)])).toMatchObject([{ type: "success" }]);
 });
 
 test("I02 imports an OmniProxy export, verifies identity and project, and seals tokens with client config", async () => {

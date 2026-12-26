@@ -1,5 +1,5 @@
 import { createHash, randomBytes } from "node:crypto";
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 
@@ -18,13 +18,15 @@ function check(ok: unknown, stage: string): asserts ok {
   if (!ok) throw Error(`宿主验证失败：${stage}`);
 }
 
-async function run(restart: boolean, previousB?: string) {
-  const child = Bun.spawn([process.execPath, join(dir, "host.js")], {
-    cwd: dir, stdin: "pipe", stdout: "pipe", stderr: "ignore",
+async function run(restart: boolean, previousB?: string, webImport = false) {
+  const cwd = webImport ? join(dir, "web") : dir;
+  const preload = webImport ? ["--preload", join(dir, "mock-google.js")] : [];
+  const child = Bun.spawn([process.execPath, ...preload, join(dir, "host.js")], {
+    cwd, stdin: "pipe", stdout: "pipe", stderr: "ignore",
     env: {
       SystemRoot: process.env.SystemRoot, HOME: dir, USERPROFILE: dir, TEMP: dir, TMP: dir,
       XDG_CONFIG_HOME: dir, XDG_CACHE_HOME: dir, XDG_DATA_HOME: dir, BUN_INSTALL_AUTO: "disable",
-      OMNIGRAVITY_MODE: "isolated-mock", OMNIGRAVITY_OFFLINE_KEY_FILE: key,
+      ...(!webImport && { OMNIGRAVITY_MODE: "isolated-mock", OMNIGRAVITY_OFFLINE_KEY_FILE: key }),
     },
   });
   const timer = setTimeout(() => child.kill(), 15000);
@@ -70,9 +72,29 @@ async function run(restart: boolean, previousB?: string) {
     return saved.account as string;
   }
   try {
-    const loaded = await rpc("init", { authPath: join(dir, "plugin-auth.json"), directory: dir,
+    const loaded = await rpc("init", { authPath: join(cwd, "plugin-auth.json"), directory: cwd,
       plugins: [{ spec: provider, target }] });
     check(loaded.plugins.length === 1 && !loaded.plugins[0].error, "package.json 加载");
+    if (webImport) {
+      const list = await rpc("providers", {});
+      check(list.find((item: any) => item.id === provider)?.importable, "宿主识别文件导入");
+      const start = await rpc("authorize", { provider, method: 0, account: "new" });
+      check(start.ok && start.method === "auto" && !start.url && start.instructions.includes("从文件导入"), "首屏不跳转 OAuth");
+      await rpc("cancelAuthorization", { session: start.session });
+      const text = JSON.stringify({
+        clientId: "fake-id", clientSecret: "fake-client-secret", accessToken: "fake-access",
+        refreshToken: "fake-refresh", expiresAt: Date.now() + 3600000, subject: "mock-subject",
+        email: "mock@example.test", project: "mock-project",
+      });
+      const { results } = await rpc("importFiles", { provider, texts: ["{", text] });
+      check(results[0]?.status === "failed" && results[1]?.status === (restart ? "updated" : "added"),
+        "混合导入与同账号更新");
+      const saved = readFileSync(join(cwd, "plugin-auth.json"), "utf8");
+      check(!/fake-(access|refresh|client-secret)/.test(saved + JSON.stringify(results)) &&
+        JSON.parse(saved)[provider]?.envelope, "导入后令牌不明文落盘或回显");
+      console.log(`网页导入协议：${restart ? "重新导入" : "首次添加"}通过`);
+      return provider;
+    }
     const a = restart ? provider : await login("A");
     const b = restart ? previousB! : await login("B");
     check(a === provider && b.startsWith(provider + "#"), "账号分槽");
@@ -120,6 +142,23 @@ try {
   writeFileSync(key, randomBytes(32), { mode: 0o600 });
   writeFileSync(join(dir, "host.js"), js);
   await run(true, await run(false));
+  // 只替换上游传输，使用未经修改的宿主及真实插件入口，不加载用户配置或访问 Google。
+  mkdirSync(join(dir, "web"), { mode: 0o700 });
+  writeFileSync(join(dir, "mock-google.js"), `
+    globalThis.fetch = async (input) => {
+      const url = String(input.url ?? input);
+      if (url === "https://www.googleapis.com/oauth2/v2/userinfo")
+        return Response.json({id:"mock-subject", email:"mock@example.test", verified_email:true});
+      if (url === "https://cloudcode-pa.googleapis.com/v1internal:loadCodeAssist")
+        return Response.json({cloudaicompanionProject:"mock-project"});
+      throw Error("非预期外联");
+    };
+  `);
+  await run(false, undefined, true);
+  const keyFile = join(dir, "web", "omnigravity-private", "key");
+  const original = readFileSync(keyFile);
+  await run(true, undefined, true);
+  check(original.length === 32 && original.equals(readFileSync(keyFile)), "重启复用密钥");
 } finally {
   rmSync(dir, { recursive: true, force: true });
 }

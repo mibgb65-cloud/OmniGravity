@@ -2,14 +2,26 @@
 
 Magpie 原生 Provider 插件，ID `omnigravity`，入口 `src/index.ts`。让 Magpie 的 OpenAI Chat Completions 网关直接使用已授权的 Google Code Assist 订阅，不运行 agy、OmniProxy 或额外推理服务。
 
-**当前可用方式只有导入 Google 登录信息**：通过 `OMNIGRAVITY_MODE=imported` 导入本机 OmniProxy 已登录的 Google 订阅账号凭据，由插件按固定官方端点直接访问上游。插件不提供 OAuth 授权码登录（`authorize` 返回 `authorization_blocked`），也不接受其他来源的登录信息。该模式会进行真实 Google 外联，并复用 OmniProxy 所用的官方 Antigravity 桌面客户端配置，请自行确认账号授权与 Google 条款风险。
+**只支持导入 Google 登录信息**：使用本项目导出脚本生成的 OmniProxy 账号 JSON，不提供 OAuth 授权码登录。导入会向 Google 验证身份和项目，并复用 OmniProxy 所用的官方 Antigravity 桌面客户端配置，请确认账号授权与 Google 条款风险。
 
-## 使用（导入 Google 登录信息）
+## 网页添加账号（0.1.1 起）
+
+1. 安装或更新 OmniGravity，重新加载插件并刷新 Magpie 网页。旧版停在「登录未完成」时，先点「取消」，再重新选择供应商。
+2. 打开「供应商」→「来自插件」→「OmniGravity」，点击 **改为从文件导入…**。即使标题提示完成浏览器登录，也无需打开 Google 登录页。等待超时可点「重试」。
+3. 点击「选择文件…」选择下方脚本导出的 JSON，或在导入框粘贴 JSON，点击「导入」。支持单个账号、账号数组和 `accounts` 包装格式；每份 JSON 不超过 1 MiB，每批最多 100 个账号。请逐条查看「已添加」「已更新」或「未添加」的结果。
+
+文件包含可用凭据，网页会将内容发给 Magpie 服务端。只在可信的本机或受保护的 HTTPS 连接中导入；勿发到聊天、工单或 Git 仓库。
+
+默认安装无需设置环境变量。原生 Magpie 首次加载时在其配置目录生成 `omnigravity-private/key`（32 字节），更新插件及重启后复用。请保护该目录的访问权限，尤其是 Windows 的继承权限。密钥与 `plugin-auth.json` 同在配置目录，拿到完整备份的人可能解密凭据；请加密备份，迁移时妥善保留配套密钥。
+
+若原先使用独立密钥，请保留 `OMNIGRAVITY_MODE=imported` 和原密钥文件。设置了模式或任一密钥变量时不启用自动密钥。遇到 `host_capabilities_unavailable`，请检查变量是否成套、配置目录写权限、密钥是否有效以及 Magpie 版本；不要删除旧密钥来重试。
+
+## 导出文件与 Docker 命令行导入
 
 前置条件：
 
 - 本机 Windows 当前用户下已有 OmniProxy 登录的 Google 订阅账号（凭据由 DPAPI 保护）。
-- 以导入模式运行的容器已注册本插件，并设置 `OMNIGRAVITY_MODE=imported` 与 32 字节密钥文件 `OMNIGRAVITY_KEY_FILE=/run/og/key`（兼容 `OMNIGRAVITY_OFFLINE_KEY_FILE`，密钥属主 65532、权限 0600）。其余密钥卷、只读挂载和 Bun 运行时准备见[部署指南](docs/deploy/docker.md)。
+- 网页导入只需执行第 1 步。以下容器示例使用独立密钥：已注册本插件，并设置 `OMNIGRAVITY_MODE=imported` 与 32 字节密钥文件 `OMNIGRAVITY_KEY_FILE=/run/og/key`（兼容 `OMNIGRAVITY_OFFLINE_KEY_FILE`，密钥属主 65532、权限 0600）。其余密钥卷、只读挂载和 Bun 运行时准备见[部署指南](docs/deploy/docker.md)。
 
 ```sh
 # 1. 在 Windows 当前用户下导出（DPAPI 解密，只打印脱敏摘要）
