@@ -26,6 +26,12 @@ export function isAntigravityCallerName(value: string): boolean {
   return (ANTIGRAVITY_CALLER_ALIASES as readonly string[]).includes(normalized);
 }
 
+export function isClaudeModelName(value: string): boolean {
+  const normalized = value.trim().toLowerCase();
+  const modelId = normalized.slice(normalized.lastIndexOf("/") + 1);
+  return modelId.startsWith("claude-");
+}
+
 export function parseAllowedCallers(raw: string | undefined): Set<string> {
   const allowed = new Set<string>();
   if (!raw) return allowed;

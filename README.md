@@ -74,7 +74,9 @@ Gemini 模型的上下文元数据统一为 512K（524288 token）；这只是�
 
 ### Magpie 模型测试与 Antigravity 客户端
 
-默认无需设置 `OMNIGRAVITY_ALLOWED_CALLERS`，Magpie 的模型测试、Antigravity CLI、Desktop 和其他已获网关授权的客户端都可调用。若需要在同一实例测试并使用多个客户端，请保持该变量未设置。Magpie 的内置测试可能没有调用方标记，显式启用白名单后会被拒绝。
+OmniGravity 的 Claude 型号始终只允许带有 Antigravity 调用方标记的 Desktop 或 CLI 请求；其他 agent 即使能看到 Claude 型号，也会收到 `403 claude_caller_not_allowed`。Gemini 型号仍按原有调用方策略工作。
+
+默认无需设置 `OMNIGRAVITY_ALLOWED_CALLERS`，Magpie 的模型测试、Antigravity CLI、Desktop 和其他已获网关授权的客户端都可调用 Gemini。若需要对所有模型再启用全局白名单，可设置 `OMNIGRAVITY_ALLOWED_CALLERS`；该白名单会在 Claude 专用限制之前生效。Magpie 的内置测试可能没有调用方标记，显式启用白名单后会被拒绝。
 
 设置 `OMNIGRAVITY_ALLOWED_CALLERS=antigravity` 后，插件只接受 Magpie 标记为 Antigravity 的请求（Antigravity 桌面端 `antigravity/hub/...`、agy CLI，以及 `agy` 标记），其他客户端或没有调用方标记的请求返回 `403 caller_not_allowed`。该判断来自 Magpie 根据 User-Agent 或网关密钥名对调用方的识别，可被伪造，不能替代网关密钥、模型限制或网络隔离。不设置该变量时不限制调用方。
 

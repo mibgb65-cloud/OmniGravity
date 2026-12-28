@@ -431,9 +431,11 @@ test("J11 网页开关只改变 Gemini 推理出口，复用 loader 也读取最
     return false;
   }, new Error("unexpected transport"));
   const loader = await host.loader("A");
-  const chat = (model: string, stream = false) => host.runInAccount("A", async () => {
+  const chat = (model: string, stream = false, caller = "") => host.runInAccount("A", async () => {
     const response = await loader.fetch(`${loader.baseURL}/chat/completions`, {
-      method: "POST", body: JSON.stringify({ model, stream, messages: [{ role: "user", content: "hi" }] }),
+      method: "POST",
+      headers: caller ? { "x-magpie-caller-agent": caller } : undefined,
+      body: JSON.stringify({ model, stream, messages: [{ role: "user", content: "hi" }] }),
     });
     await response.text();
     expect(response.status).toBe(200);
@@ -443,7 +445,7 @@ test("J11 网页开关只改变 Gemini 推理出口，复用 loader 也读取最
   host.providerOptions.geminiRelay = true;
   await host.models("A", { refresh: true });
   await host.usage("A");
-  await chat(claude);
+  await chat(claude, false, "antigravity-desktop");
   await chat(gemini);
   await chat("gemini-4-neon", true);
   expect(host.upstream.generateCalls.at(-1)?.model).toBe(gemini);
@@ -482,8 +484,34 @@ test("J13 转发端口缺失或不合法只拒绝已开启分流的 Gemini，错
     expect(text).toContain("relay_unavailable");
     expect(text).not.toContain("private-sentinel");
     expect(host.upstream.generateCalls).toHaveLength(0);
-    expect((await host.chat("A", { model: claude, messages })).status).toBe(200);
+    expect((await host.chat("A", { model: claude, messages }, {
+      headers: { "x-magpie-caller-agent": "antigravity-desktop" },
+    })).status).toBe(200);
     host.providerOptions.geminiRelay = false;
     expect((await host.chat("A", { model: gemini, messages })).status).toBe(200);
   }
+});
+
+test("J14 Claude 型号只允许 Antigravity Desktop/CLI，其他 agent 被拒绝而 Gemini 不受影响", async () => {
+  const host = await createFakeHost({ accounts: [accountSeed("A")] });
+  const claude = "claude-opus-5-5-high";
+  const gemini = "gemini-4-neon-high";
+  host.upstream.setModelsResponse("A", availableModelsRaw([claude, gemini]));
+  const messages = [{ role: "user", content: "hi" }];
+
+  for (const caller of ["antigravity-desktop", "agy-cli"]) {
+    expect((await host.chat("A", { model: claude, messages }, {
+      headers: { "x-magpie-caller-agent": caller },
+    })).status).toBe(200);
+  }
+  const blocked = await host.chat("A", { model: claude, messages }, {
+    headers: { "x-magpie-caller-agent": "codex" },
+  });
+  expect(blocked.status).toBe(403);
+  expect(await blocked.json()).toMatchObject({ error: { code: "claude_caller_not_allowed" } });
+
+  expect((await host.chat("A", { model: gemini, messages }, {
+    headers: { "x-magpie-caller-agent": "codex" },
+  })).status).toBe(200);
+  expect(host.upstream.generateCalls).toHaveLength(3);
 });

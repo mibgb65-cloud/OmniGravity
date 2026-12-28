@@ -1,4 +1,4 @@
-import { PROVIDER_ID, PROVIDER_API, UPSTREAM_USER_AGENT, buildProviderConfigEntry, normalizePluginSettings, parseAllowedCallers, isAntigravityCallerName } from "./config";
+import { PROVIDER_ID, PROVIDER_API, UPSTREAM_USER_AGENT, buildProviderConfigEntry, normalizePluginSettings, parseAllowedCallers, isAntigravityCallerName, isClaudeModelName } from "./config";
 import type { PluginSettings } from "./config";
 import { failure, isPluginError } from "./errors";
 import type { PluginError } from "./errors";
@@ -1192,6 +1192,13 @@ export const OmniGravityPlugin = async (input: MagpiePluginInput = {}, options?:
       } catch (error) {
         const pluginError = toPluginFailure(error);
         return errorResponse(pluginError.status, pluginError.code, pluginError.message);
+      }
+      if (isClaudeModelName(request.model) && !isAntigravityCallerName(caller)) {
+        return errorResponse(
+          403,
+          "claude_caller_not_allowed",
+          "Claude 模型仅允许 Google Antigravity Desktop 或 CLI 调用",
+        );
       }
       const stream = request.stream === true;
 
