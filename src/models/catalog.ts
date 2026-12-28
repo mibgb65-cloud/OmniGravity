@@ -26,7 +26,8 @@ const MAX_MODELS = 1000;
 const MAX_SORTS = 32;
 const MAX_GROUPS = 64;
 const MAX_IDS_PER_GROUP = 1000;
-const GEMINI_CONTEXT_WINDOW = 512 * 1024;
+// Kettu 的模型选择器按千进制显示 token 数，524288 会显示为 524K。
+const DEFAULT_CONTEXT_TOKENS = 512_000;
 
 // Kettu 的 Antigravity ACP 会把同一基础型号的多个 `-low/-medium/...` 条目
 // 合并成一个型号并生成 thought_level。不能同时发布裸基础 ID，否则 ACP 会关闭
@@ -146,10 +147,10 @@ export function parseAvailableModels(raw: unknown, options: ParseCatalogOptions 
       id,
       name,
       family,
-      ...(family === "gemini"
+      ...(family === "gemini" || family === "claude"
         ? {
-            contextWindow: GEMINI_CONTEXT_WINDOW,
-            limit: { context: GEMINI_CONTEXT_WINDOW, output: 0 },
+            contextWindow: DEFAULT_CONTEXT_TOKENS,
+            limit: { context: DEFAULT_CONTEXT_TOKENS, output: 0 },
           }
         : {}),
       ...(reasoningLevels ? { reasoning: true, reasoningLevels } : {}),

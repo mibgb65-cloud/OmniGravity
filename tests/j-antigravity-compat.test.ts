@@ -316,6 +316,9 @@ test("J07 Magpie 无调用方探测：15 个 Gemini 档位保留原型号，不�
   host.upstream.setModelsResponse("A", availableModelsRaw(models));
   const listing = await host.models("A");
   expect(Object.keys(listing)).toEqual(models.map(id => id.replace("gemini-helium-", "gemini-4-helium-")));
+  for (const entry of Object.values(listing)) {
+    expect(entry).toMatchObject({ contextWindow: 512_000, limit: { context: 512_000 } });
+  }
   expect(host.upstream.generateCalls).toHaveLength(0);
   for (const upstream of models) {
     const model = upstream.replace("gemini-helium-", "gemini-4-helium-");
@@ -492,6 +495,24 @@ test("J13 转发端口缺失或不合法只拒绝已开启分流的 Gemini，错
     host.providerOptions.geminiRelay = false;
     expect((await host.chat("A", { model: gemini, messages })).status).toBe(200);
   }
+});
+
+test("Claude 各档位在刷新及缓存目录均声明 512K，不覆盖其他模型族", async () => {
+  const host = await createFakeHost({ accounts: [accountSeed("A")] });
+  const ids = ["claude-opus-5-5", "claude-sonnet-5-5"].flatMap(base =>
+    ["low", "medium", "high"].map(level => `${base}-${level}`));
+  const other = "gpt-oss-120b-high";
+  host.upstream.setModelsResponse("A", availableModelsRaw([...ids, other]));
+  for (const refresh of [true, false]) {
+    const listing = await host.models("A", { refresh });
+    for (const id of ids) {
+      expect(listing[id]).toMatchObject({ contextWindow: 512_000, limit: { context: 512_000 } });
+    }
+    expect(listing[other].contextWindow).toBeUndefined();
+    expect(listing[other].limit).toBeUndefined();
+  }
+  expect(host.upstream.modelsCalls).toHaveLength(1);
+  expect(host.upstream.generateCalls).toHaveLength(0);
 });
 
 test("J14 Claude 型号只允许 Antigravity Desktop/CLI，其他 agent 被拒绝而 Gemini 不受影响", async () => {

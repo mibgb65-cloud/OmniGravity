@@ -71,8 +71,7 @@ Kettu 0.1.112 及更高版本的 Google Antigravity 适配器正确合并为一�
 `thought_level` 思考程度菜单。裸基础 ID 仍保留在插件内部路由表中，直接请求时不会
 被错误改写。
 
-Gemini 模型的上下文元数据统一为 512K（524288 token）；这只是模型目录提示，不会
-覆盖会话运行时的实际上下文限制。
+Gemini 和 Claude 的模型目录均通过 `contextWindow` 和 `limit.context` 声明默认上下文为 512K（512000 token）。该值供客户端规划上下文，不会提高上游限制，也不覆盖客户端显式设置。
 
 ### Magpie 模型测试与 Antigravity 客户端
 

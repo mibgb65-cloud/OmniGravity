@@ -58,8 +58,8 @@ test("M00 hides Gemini base IDs when Antigravity effort variants are available",
   expect(published).not.toHaveProperty("gemini-4-carbon");
   expect(published).toHaveProperty("gemini-4-neon-high");
   expect(published).toHaveProperty("gemini-4-carbon-medium");
-  expect(published["gemini-4-neon-high"]?.contextWindow).toBe(512 * 1024);
-  expect(published["gemini-4-neon-high"]?.limit?.context).toBe(512 * 1024);
+  expect(published["gemini-4-neon-high"]?.contextWindow).toBe(512_000);
+  expect(published["gemini-4-neon-high"]?.limit?.context).toBe(512_000);
   expect(published["gemini-4-neon-high"]?.reasoning).toBe(true);
   expect(published["gemini-4-neon-high"]?.reasoningLevels).toEqual(["low", "medium", "high", "xhigh"]);
 
@@ -78,7 +78,7 @@ test("Helium 两种拼法按档位合并，原生 ID 优先，不公布历史档
   expect(Object.keys(models)).toEqual([`${base}-high`, `${base}-low`]);
   expect(models[`${base}-high`].name).toBe("Native");
   expect(models[`${base}-low`].reasoningLevels).toEqual(["low", "high"]);
-  expect(models[`${base}-low`]).toMatchObject({ contextWindow: 524288, limit: { context: 524288 } });
+  expect(models[`${base}-low`]).toMatchObject({ contextWindow: 512_000, limit: { context: 512_000 } });
   expect(resolveModelForAccount(catalog, { model: base }).upstreamModel).toBe("gemini-helium");
   expect(resolveModelForAccount(catalog, { model: `${base}-high` }).upstreamModel).toBe(`${base}-high`);
   expect(resolveModelForAccount(catalog, { model: `${base}-low` }).upstreamModel).toBe("gemini-helium-low");
@@ -316,7 +316,7 @@ test("M02 publishes only supported selected chat models without synthetic bases"
   expect(catalog.published.some((model) => model.id === "claude-sonnet-4")).toBe(false);
   expect(Object.keys(catalog.routable).sort()).toEqual(["gemini-2.5-pro", "gemini-helium-high"]);
   const entry = catalog.routable["gemini-helium-high"];
-  expect(entry.limit?.context).toBe(512 * 1024);
+  expect(entry.limit?.context).toBe(512_000);
   expect(entry.reasoning).toBeUndefined();
   expect(entry.tool_call).toBeUndefined();
 });
