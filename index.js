@@ -1178,7 +1178,7 @@ var MAX_MODELS = 1000;
 var MAX_SORTS = 32;
 var MAX_GROUPS = 64;
 var MAX_IDS_PER_GROUP = 1000;
-var GEMINI_CONTEXT_WINDOW = 512 * 1024;
+var DEFAULT_CONTEXT_TOKENS = 512000;
 var ANTIGRAVITY_EFFORT_GROUPS = {
   "gemini-4-neon": ["low", "medium", "high", "xhigh"],
   "gemini-4-hydrogen": ["low", "medium", "high", "xhigh"],
@@ -1302,9 +1302,9 @@ function parseAvailableModels(raw, options = {}) {
       id,
       name,
       family,
-      ...family === "gemini" ? {
-        contextWindow: GEMINI_CONTEXT_WINDOW,
-        limit: { context: GEMINI_CONTEXT_WINDOW, output: 0 }
+      ...family === "gemini" || family === "claude" ? {
+        contextWindow: DEFAULT_CONTEXT_TOKENS,
+        limit: { context: DEFAULT_CONTEXT_TOKENS, output: 0 }
       } : {},
       ...reasoningLevels ? { reasoning: true, reasoningLevels } : {}
     };
