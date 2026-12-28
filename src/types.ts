@@ -150,8 +150,11 @@ export interface ModelEntry {
   id?: string;
   name: string;
   provider?: { npm?: string; api?: string };
+  /** 模型上下文窗口，供支持模型元数据的宿主显示。 */
+  contextWindow?: number;
   limit?: { context: number; output: number };
   reasoning?: boolean;
+  reasoningLevels?: string[];
   tool_call?: boolean;
   modalities?: { input: string[]; output: string[] };
   [key: string]: unknown;

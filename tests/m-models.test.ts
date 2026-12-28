@@ -36,6 +36,37 @@ async function expectPluginFailureAsync(fn: () => Promise<unknown>, code?: strin
   throw new Error("expected plugin failure");
 }
 
+test("M00 hides Gemini base IDs when Antigravity effort variants are available", async () => {
+  const store = new CatalogStore();
+  const ids = [
+    "gemini-4-neon",
+    "gemini-4-neon-low",
+    "gemini-4-neon-medium",
+    "gemini-4-neon-high",
+    "gemini-4-neon-xhigh",
+    "gemini-4-carbon",
+    "gemini-4-carbon-low",
+    "gemini-4-carbon-medium",
+    "gemini-4-carbon-high",
+  ];
+  await store.refresh({ id: "A", project: "project-A", authVersion: "v1" }, () =>
+    Promise.resolve(availableModelsRaw(ids)),
+  );
+
+  const published = store.publishForAccount("A", "v1");
+  expect(published).not.toHaveProperty("gemini-4-neon");
+  expect(published).not.toHaveProperty("gemini-4-carbon");
+  expect(published).toHaveProperty("gemini-4-neon-high");
+  expect(published).toHaveProperty("gemini-4-carbon-medium");
+  expect(published["gemini-4-neon-high"]?.contextWindow).toBe(512 * 1024);
+  expect(published["gemini-4-neon-high"]?.reasoning).toBe(true);
+  expect(published["gemini-4-neon-high"]?.reasoningLevels).toEqual(["low", "medium", "high", "xhigh"]);
+
+  // 裸基础 ID 不从内部路由表删除，兼容直接请求和旧客户端。
+  expect(store.get("A", "v1")?.routable["gemini-4-neon"]).toBeDefined();
+  expect(store.get("A", "v1")?.routable["gemini-4-carbon"]).toBeDefined();
+});
+
 test("M01 refreshes catalogs per account/project and isolates callable models while deduplicating display", async () => {
   const store = new CatalogStore();
   const calls: string[] = [];
@@ -138,18 +169,18 @@ test("编排型号按账号补充，保持官方排序、名称与原始 ID，�
     { accountId: "B", authVersion: "v1" });
   const store = new CatalogStore([a, b]);
   const models = store.publishForAccount("A", "v1");
-  expect(Object.keys(models)).toEqual(["gemini-4-neon-high", carbon, neon, base, "gemini-4-neon"]);
+  expect(Object.keys(models)).toEqual(["gemini-4-neon-high", carbon, neon, base]);
   expect(models[carbon].name).toBe("Orchestrator (Carbon Preview)");
   expect(models[neon].name).toBe("Orchestrator (Neon)");
   expect(models[base].name).toBe("Orchestrator");
-  expect(a.published.map(entry => entry.selected)).toEqual([true, true, false, false, false]);
+  expect(a.published.map(entry => entry.selected)).toEqual([true, true, false, false]);
   expect(Object.keys(store.publishForAccount("B", "v1"))).toEqual([argon]);
   expect(resolveModelForAccount(a, { model: neon }).upstreamModel).toBe(neon);
   expectPluginFailure(() => resolveModelForAccount(a, { model: argon }), "model_unavailable");
   expectPluginFailure(() => resolveModelForAccount(b, { model: carbon }), "model_unavailable");
 });
 
-test("Gemini 基础型号仅从当前账号可选且能默认路由的档位补齐", () => {
+test("Gemini 档位不再合成裸基础型号，交给 Antigravity ACP 分组", () => {
   const selected = [
     "gemini-4-neon-low", "gemini-4-neon-high", "gemini-4-neon-low",
     "gemini-4-carbon-preview", "gemini-other-none", "gemini-other-low-high",
@@ -161,10 +192,9 @@ test("Gemini 基础型号仅从当前账号可选且能默认路由的档位补�
     internal: ["gemini-helium-medium"],
   }), { accountId: "A", authVersion: "v1" });
   const models = new CatalogStore([catalog]).publishForAccount("A", "v1");
-  expect(Object.keys(models)).toEqual([...new Set(selected), "gemini-4-neon"]);
-  expect(models["gemini-4-neon"]).toEqual({ id: "gemini-4-neon", name: "gemini-4-neon" });
+  expect(Object.keys(models)).toEqual([...new Set(selected)]);
   expect(catalog.routable["gemini-4-neon"]).toBeUndefined();
-  expect(catalog.published.at(-1)?.selected).toBe(false);
+  expect(catalog.published.every(entry => entry.selected)).toBe(true);
   expectPluginFailure(() => resolveModelForAccount(catalog, { model: "gemini-4-hydrogen" }), "model_unavailable");
 });
 
@@ -189,15 +219,15 @@ test("基础型号按账号选择默认或显式档位，精确 ID 不被覆盖�
   const base = "gemini-4-neon";
   host.upstream.setModelsResponse("A", availableModelsRaw([`${base}-low`, `${base}-high`]));
   host.upstream.setModelsResponse("B", availableModelsRaw([`${base}-tiered-high`, `${base}-medium`]));
-  expect(Object.keys(await host.models("A"))).toEqual([`${base}-low`, `${base}-high`, base]);
-  expect(Object.keys(await host.models("B"))).toEqual([`${base}-tiered-high`, `${base}-medium`, `${base}-tiered`, base]);
+  expect(Object.keys(await host.models("A"))).toEqual([`${base}-low`, `${base}-high`]);
+  expect(Object.keys(await host.models("B"))).toEqual([`${base}-tiered-high`, `${base}-medium`]);
   expect(host.upstream.generateCalls).toHaveLength(0);
   for (const [account, model, effort, target] of [
-    ["A", base, undefined, `${base}-high`],
-    ["A", base, "low", `${base}-low`],
+    ["A", `${base}-high`, undefined, `${base}-high`],
+    ["A", `${base}-low`, "low", `${base}-low`],
     ["A", `${base}-low`, "high", `${base}-low`],
-    ["B", base, undefined, `${base}-medium`],
-    ["B", `${base}-tiered`, undefined, `${base}-tiered-high`],
+    ["B", `${base}-medium`, undefined, `${base}-medium`],
+    ["B", `${base}-tiered-high`, undefined, `${base}-tiered-high`],
   ] as const) {
     const response = await host.chat(account, {
       model, reasoning_effort: effort, messages: [{ role: "user", content: "hi" }],
@@ -208,10 +238,10 @@ test("基础型号按账号选择默认或显式档位，精确 ID 不被覆盖�
   }
   host.upstream.setModelsResponse("A", availableModelsRaw([], { disabled: [`${base}-high`] }));
   expect(Object.keys(await host.models("A", { refresh: true }))).toEqual([]);
-  expect((await host.models("B"))[base]).toBeDefined();
+  expect((await host.models("B"))[`${base}-medium`]).toBeDefined();
 });
 
-test("M02 publishes only supported selected chat models and their Gemini bases once, without guessing capabilities", () => {
+test("M02 publishes only supported selected chat models without synthetic bases", () => {
   const raw = {
     models: {
       "gemini-helium-high": { displayName: "Gemini Helium High" },
@@ -251,7 +281,7 @@ test("M02 publishes only supported selected chat models and their Gemini bases o
     ],
   };
   const catalog = parseAvailableModels(raw, { accountId: "A", project: "project-A", authVersion: "v1", now: T });
-  expect(catalog.published.map((model) => model.id).sort()).toEqual(["gemini-2.5-pro", "gemini-helium", "gemini-helium-high"]);
+  expect(catalog.published.map((model) => model.id).sort()).toEqual(["gemini-2.5-pro", "gemini-helium-high"]);
   expect(catalog.published.find((model) => model.id === "gemini-helium-high")?.name).toBe("Gemini Helium High");
   expect(catalog.published.find((model) => model.id === "gemini-2.5-pro")?.name).toBe("gemini-2.5-pro");
   expect(catalog.published.some((model) => model.id === "claude-sonnet-4")).toBe(false);
@@ -284,7 +314,7 @@ test("M03 distinguishes selector publication from exact routable historical Gemi
   };
   const catalog = parseAvailableModels(raw, { accountId: "A", project: "project-A", authVersion: "v1", now: T });
   const publishedIds = catalog.published.map((model) => model.id).sort();
-  expect(publishedIds).toEqual(["claude-sonnet-selected", "gemini-helium", "gemini-helium-high", "gpt-oss-120b-selected"]);
+  expect(publishedIds).toEqual(["claude-sonnet-selected", "gemini-helium-high", "gpt-oss-120b-selected"]);
   expect(Object.keys(catalog.routable).sort()).toEqual(
     [
       "claude-sonnet-selected",

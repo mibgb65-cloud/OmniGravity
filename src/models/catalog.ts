@@ -1,6 +1,5 @@
 import { failure, isPluginError } from "../errors";
 import type { AccountCatalog, ModelEntry, PublishedModel, RoutableModel } from "../types";
-import { geminiBaseForTier } from "./naming";
 
 export interface ParseCatalogOptions {
   accountId?: string;
@@ -26,6 +25,19 @@ const MAX_MODELS = 1000;
 const MAX_SORTS = 32;
 const MAX_GROUPS = 64;
 const MAX_IDS_PER_GROUP = 1000;
+const GEMINI_CONTEXT_WINDOW = 512 * 1024;
+
+// Kettu 的 Antigravity ACP 会把同一基础型号的多个 `-low/-medium/...` 条目
+// 合并成一个型号并生成 thought_level。不能同时发布裸基础 ID，否则 ACP 会关闭
+// 这项分组能力；裸 ID 仍保留在内部路由表中，兼容直接请求。
+const ANTIGRAVITY_EFFORT_GROUPS: Readonly<Record<string, readonly string[]>> = {
+  "gemini-4-neon": ["low", "medium", "high", "xhigh"],
+  "gemini-4-hydrogen": ["low", "medium", "high", "xhigh"],
+  "gemini-helium": ["low", "medium", "high", "xhigh"],
+  "gemini-4-carbon": ["low", "medium", "high"],
+  "gemini-4-argon": ["low", "medium", "high"],
+  "gemini-3.8-flash": ["low", "medium", "high"],
+};
 
 // 编排角色可能只出现在 models 中。这里只定义已知角色的备用名称，不生成上游未返回的型号。
 const ORCHESTRATOR_NAMES = new Map([
@@ -55,6 +67,31 @@ function isChatModel(id: string, entry: Record<string, unknown>): boolean {
   if (/(^|[-_])(unknown|alien|completion|complete)([-_]|$)/i.test(id)) return false;
   if (id === "chat_completion" || id === "tab_complete") return false;
   return true;
+}
+
+function shouldHideGroupedGeminiBase(
+  id: string,
+  entries: Record<string, Record<string, unknown>>,
+): boolean {
+  if (!ANTIGRAVITY_EFFORT_GROUPS[id]) return false;
+  return groupedGeminiEffortLevels(id, entries) !== undefined;
+}
+
+function groupedGeminiEffortLevels(
+  id: string,
+  entries: Record<string, Record<string, unknown>>,
+): string[] | undefined {
+  const baseId = Object.keys(ANTIGRAVITY_EFFORT_GROUPS).find(
+    (candidate) => id === candidate || id.startsWith(`${candidate}-`),
+  );
+  if (!baseId) return undefined;
+  const levels = ANTIGRAVITY_EFFORT_GROUPS[baseId];
+  const availableLevels = levels.filter((level) => {
+    const variantId = `${baseId}-${level}`;
+    const variant = entries[variantId];
+    return variant !== undefined && isChatModel(variantId, variant);
+  });
+  return availableLevels.length >= 2 ? [...availableLevels] : undefined;
 }
 
 function familyOf(id: string): string {
@@ -114,26 +151,26 @@ export function parseAvailableModels(raw: unknown, options: ParseCatalogOptions 
     const rawName = typeof entry.displayName === "string" ? entry.displayName.trim() : "";
     const role = ORCHESTRATOR_NAMES.get(id);
     const name = rawName && rawName !== id ? rawName : role ?? id;
-    routable[id] = { id, name, family };
+    const reasoningLevels = groupedGeminiEffortLevels(id, entries);
+    routable[id] = {
+      id,
+      name,
+      family,
+      ...(family === "gemini" ? { contextWindow: GEMINI_CONTEXT_WINDOW } : {}),
+      ...(reasoningLevels ? { reasoning: true, reasoningLevels } : {}),
+    };
     if (role && !selected) publishedOrder.push(id);
   }
 
   const published: PublishedModel[] = [];
-  const missingBases = new Set<string>();
   for (const id of publishedOrder) {
     const model = routable[id];
     if (!model) continue;
+    // 有两个以上档位时，不把裸基础 ID 与档位一起交给 Antigravity；
+    // 否则 `agy acp` 会取消分组，Kettu 只能显示“当前模型不支持”。
+    if (shouldHideGroupedGeminiBase(id, entries)) continue;
     const selected = selectedSet.has(id);
     published.push({ id, name: model.name, family: model.family, selected });
-    if (!selected || model.family !== "gemini") continue;
-    const base = geminiBaseForTier(id);
-    // 以过滤前的目录为准，不能把禁用、内部或仅支持精确调用的历史型号重新展示出来。
-    if (base && !entries[base]) missingBases.add(base);
-  }
-  // Antigravity ACP 会合并同系列档位。仅追加展示项，让 Kettu 匹配完整 ID；
-  // 若写入 routable，精确匹配会绕过账号的默认档位和显式 effort 选择。
-  for (const id of missingBases) {
-    published.push({ id, name: id, family: "gemini", selected: false });
   }
 
   return {
@@ -232,6 +269,9 @@ export class CatalogStore {
       models[published.id] = {
         id: published.id,
         name: entry?.name ?? published.name,
+        ...(entry?.contextWindow !== undefined ? { contextWindow: entry.contextWindow } : {}),
+        ...(entry?.reasoning !== undefined ? { reasoning: entry.reasoning } : {}),
+        ...(entry?.reasoningLevels ? { reasoningLevels: [...entry.reasoningLevels] } : {}),
       };
     }
     return models;

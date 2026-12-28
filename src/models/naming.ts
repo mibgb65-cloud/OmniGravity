@@ -70,15 +70,6 @@ function layerSuffix(tiered: boolean): string {
   return tiered ? "-tiered" : "";
 }
 
-export function geminiBaseForTier(id: string): string | undefined {
-  const { base, tiered, effort } = parseModelId(id);
-  // 只展示无 effort 时也能解析的基础 ID，不能把 tiered 档位当成普通档位。
-  if (!DEFAULT_EFFORT_ORDER.some(level => level === effort)) return undefined;
-  if (!base.startsWith("gemini-") || base.endsWith("-") || base.startsWith("gemini-pro-orchestrator")) return undefined;
-  if (parseModelId(base).effort) return undefined;
-  return base + layerSuffix(tiered);
-}
-
 function unavailable(model: string): never {
   throw failure("model_unavailable", 404, `模型不可用 model unavailable: ${model}`);
 }

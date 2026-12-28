@@ -61,11 +61,16 @@ docker restart <container>
 
 模型可见仅表示账号目录包含该 ID，不保证上游接受聊天请求或提供 Antigravity 原生的多代理编排功能。
 
-### Gemini 基础型号与 Kettu
+### Gemini 档位与 Antigravity 思考程度
 
-在 Magpie 中重新获取模型后，当前账号的可选 Gemini 档位仍按原顺序展示。若上游目录缺少对应基础型号，插件会在列表末尾补上基础 ID，例如同时列出 `gemini-4-neon-high` 和 `gemini-4-neon`，便于 Google Antigravity ACP 合并档位后，Kettu 仍能匹配完整 ID。
+当账号目录同时返回某个 Gemini 基础 ID 和两个以上 `-low`、`-medium`、`-high`、
+`-xhigh` 档位时，插件不会把裸基础 ID 与档位一起发布给 Magpie。这样可以让
+Kettu 0.1.112 及更高版本的 Google Antigravity 适配器正确合并为一个型号，并显示
+`thought_level` 思考程度菜单。裸基础 ID 仍保留在插件内部路由表中，直接请求时不会
+被错误改写。
 
-补充项只用于展示，不新增上游权限。请求补充的基础 ID 时，插件按显式档位或默认顺序（`high`、`medium`、`low`、`minimal`、`xhigh`、`ultra`）选择当前账号可用的档位，普通与 `tiered` 分开。已有精确 ID 优先；禁用、内部或未选中的基础型号不会被重新补入。
+Gemini 模型的上下文元数据统一为 512K（524288 token）；这只是模型目录提示，不会
+覆盖会话运行时的实际上下文限制。
 
 ### Magpie 模型测试与 Antigravity 客户端
 

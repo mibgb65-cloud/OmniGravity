@@ -314,7 +314,7 @@ test("J07 Magpie 无调用方探测：15 个 Gemini 档位保留原型号，不�
       .map(level => `${base}-${level}`),
   );
   host.upstream.setModelsResponse("A", availableModelsRaw(models));
-  expect(Object.keys(await host.models("A"))).toEqual([...models, ...bases]);
+  expect(Object.keys(await host.models("A"))).toEqual(models);
   expect(host.upstream.generateCalls).toHaveLength(0);
   for (const model of models) {
     const response = await host.chat("A", {
