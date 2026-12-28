@@ -48,6 +48,11 @@ function isAntigravityCallerName(value) {
   const normalized = value.trim().toLowerCase();
   return ANTIGRAVITY_CALLER_ALIASES.includes(normalized);
 }
+function isClaudeModelName(value) {
+  const normalized = value.trim().toLowerCase();
+  const modelId = normalized.slice(normalized.lastIndexOf("/") + 1);
+  return modelId.startsWith("claude-");
+}
 function parseAllowedCallers(raw) {
   const allowed = new Set;
   if (!raw)
@@ -4496,6 +4501,9 @@ var OmniGravityPlugin = async (input = {}, options) => {
       } catch (error) {
         const pluginError = toPluginFailure(error);
         return errorResponse(pluginError.status, pluginError.code, pluginError.message);
+      }
+      if (isClaudeModelName(request.model) && !isAntigravityCallerName(caller)) {
+        return errorResponse(403, "claude_caller_not_allowed", "Claude \u6A21\u578B\u4EC5\u5141\u8BB8 Google Antigravity Desktop \u6216 CLI \u8C03\u7528");
       }
       const stream = request.stream === true;
       let catalog = catalogs.get(accountId, authVersion);
