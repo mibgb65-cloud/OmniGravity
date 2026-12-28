@@ -560,6 +560,17 @@ test("R07 returns 429 account_pool_cooling with the minimum Retry-After and does
   }
 });
 
+test("恢复 Helium 冷却时同档新旧 ID 取较长时间，档位和凭据版本隔离", () => {
+  const entry = { accountId: "A", authVersion: "v1", code: "rate_limited" };
+  const store = new CooldownStore([
+    { ...entry, model: "gemini-helium-high", until: T + 2000 },
+    { ...entry, model: "gemini-4-helium-high", until: T + 1000 },
+  ]);
+  expect(store.wait("A", "v1", "gemini-4-helium-high", T)).toBe(2000);
+  expect(store.wait("A", "v1", "gemini-helium-low", T)).toBe(0);
+  expect(store.wait("A", "v2", "gemini-helium-high", T)).toBe(0);
+});
+
 test("R08 (simulated scheduler contract) tries A then B once on explicit subscription rate limit, cools A for 120s and triggers one merged quota refresh", async () => {
   const attempts: string[] = [];
   let refreshCalls = 0;

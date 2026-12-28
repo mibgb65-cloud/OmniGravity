@@ -279,6 +279,7 @@ test("Q06 prescreens a true 0% group with future reset, skips it without probing
   expect(exhaustedUntil(snapshot, "gemini-helium-high", resetAt)).toEqual({ blocked: false, until: null });
   const quotas = new QuotaStore([snapshot]);
   expect(quotas.blockedUntil("A", "v1", "gemini-helium-high", T)).toEqual({ blocked: true, until: resetAt });
+  expect(quotas.blockedUntil("A", "v1", "gemini-4-helium-high", T)).toEqual({ blocked: true, until: resetAt });
   expect(quotas.blockedUntil("A", "v1", "gemini-helium-high", resetAt).blocked).toBe(false);
 
   let now = T;
@@ -452,7 +453,7 @@ test("Q10 keeps stale snapshots with timestamp and only unexpired exhaustion evi
   expect(store.get("A", "v2")).toBeUndefined();
   expect(store.blockedUntil("A", "v2", "gemini-helium-high", T + MINUTE).blocked).toBe(false);
   expect(catalogs.get("A", "v1")?.routable["gemini-helium-high"]).toBeDefined();
-  expect(Object.keys(catalogs.publishForAccount("A", "v1"))).toContain("gemini-helium-high");
+  expect(Object.keys(catalogs.publishForAccount("A", "v1"))).toContain("gemini-4-helium-high");
 
   const invalidStore = new QuotaStore([{ ...snapshot, fetchedAt: Number.NaN }]);
   expect(invalidStore.get("A", "v1")).toBeUndefined();

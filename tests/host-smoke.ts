@@ -11,7 +11,7 @@ const blob = createHash("sha1").update(`blob ${Buffer.byteLength(js)}\0`).update
 if (blob !== "f33d4885dd1c9d279827d134f6226022259add6a") throw Error("请先核对新版本宿主源码");
 const dir = mkdtempSync(join(tmpdir(), "og-host-"));
 const key = join(dir, "mock.key");
-const provider = "omnigravity", model = "gemini-helium-high";
+const provider = "omnigravity", model = "gemini-4-helium-high";
 const target = resolve(dist ? "dist" : ".");
 const common = { provider, model, npm: "@ai-sdk/openai-compatible", url: "https://omnigravity.invalid/v1/chat/completions" };
 
@@ -145,8 +145,9 @@ async function run(restart: boolean, previousB?: string, webImport = false) {
     const renewed = await rpc("keepSignedIn", { provider, account });
     check(renewed.renewed, "独立续期");
     const info = await rpc("check", { provider, account });
-    check(info.models.includes(model), "模型发现");
+    check(info.models.includes(model) && !info.models.includes("gemini-helium-high"), "模型发现");
     const usage = await rpc("usage", { provider, account, asked: true });
+    check(usage.windows.some((w: any) => w.models?.includes(model) && w.models.includes("gemini-helium-high")), "新旧 ID 共享额度");
     check(usage.windows.some((w: any) => w.name === "Gemini · 5h" && w.used === 25 && !w.display), "额度短标签与用量");
     const messages = [{ role: "user", content: "weather" }];
     const chat = (request: object, session = "host-session") => rpc("fetch", {

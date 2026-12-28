@@ -68,6 +68,34 @@ test("M00 hides Gemini base IDs when Antigravity effort variants are available",
   expect(store.get("A", "v1")?.routable["gemini-4-carbon"]).toBeDefined();
 });
 
+test("Helium 两种拼法按档位合并，原生 ID 优先，不公布历史档位", () => {
+  const base = "gemini-4-helium";
+  const selected = [`${base}-high`, "gemini-helium-high", "gemini-helium-low", "gemini-helium"];
+  const catalog = parseAvailableModels(availableModelsRaw([...selected, "gemini-helium-medium"], {
+    selectedIds: selected, displayNames: { [`${base}-high`]: "Native" },
+  }));
+  const models = new CatalogStore([catalog]).publishForAccount("", "");
+  expect(Object.keys(models)).toEqual([`${base}-high`, `${base}-low`]);
+  expect(models[`${base}-high`].name).toBe("Native");
+  expect(models[`${base}-low`].reasoningLevels).toEqual(["low", "high"]);
+  expect(models[`${base}-low`]).toMatchObject({ contextWindow: 524288, limit: { context: 524288 } });
+  expect(resolveModelForAccount(catalog, { model: base }).upstreamModel).toBe("gemini-helium");
+  expect(resolveModelForAccount(catalog, { model: `${base}-high` }).upstreamModel).toBe(`${base}-high`);
+  expect(resolveModelForAccount(catalog, { model: `${base}-low` }).upstreamModel).toBe("gemini-helium-low");
+  expectPluginFailure(() => resolveModelForAccount(catalog, { model: `${base}-medium` }), "model_unavailable");
+});
+
+test("Helium 禁用档位不参与分组，也不能从别名请求恢复", () => {
+  const ids = ["gemini-helium", "gemini-helium-low", "gemini-helium-high"];
+  const catalog = parseAvailableModels(availableModelsRaw(ids, { disabled: [ids[2]] }));
+  const models = new CatalogStore([catalog]).publishForAccount("", "");
+  expect(Object.keys(models)).toEqual(["gemini-4-helium", "gemini-4-helium-low"]);
+  expect(models["gemini-4-helium-low"].reasoningLevels).toBeUndefined();
+  for (const model of [ids[2], "gemini-4-helium-high"]) {
+    expectPluginFailure(() => resolveModelForAccount(catalog, { model }), "model_unavailable");
+  }
+});
+
 test("M01 refreshes catalogs per account/project and isolates callable models while deduplicating display", async () => {
   const store = new CatalogStore();
   const calls: string[] = [];
@@ -99,13 +127,13 @@ test("M01 refreshes catalogs per account/project and isolates callable models wh
   expect(store.get("B", "v1")).toBe(catBRef);
   const pubA = store.publishForAccount("A", "v1");
   const pubB = store.publishForAccount("B", "v1");
-  expect(Object.keys(pubA)).toContain("gemini-helium-high");
-  expect(Object.keys(pubA)).toContain("gemini-helium-medium");
+  expect(Object.keys(pubA)).toContain("gemini-4-helium-high");
+  expect(Object.keys(pubA)).toContain("gemini-4-helium-medium");
   expect(Object.keys(pubA)).toContain("gemini-common-high");
-  expect(Object.keys(pubA)).not.toContain("gemini-4-helium-high");
+  expect(Object.keys(pubA)).not.toContain("gemini-helium-high");
   expect(Object.keys(pubB)).toContain("gemini-4-helium-high");
   expect(Object.keys(pubB)).toContain("gemini-common-high");
-  expect(Object.keys(pubB)).not.toContain("gemini-helium-medium");
+  expect(Object.keys(pubB)).not.toContain("gemini-4-helium-medium");
   expectPluginFailure(() => resolveModelForAccount(store.get("B", "v1")!, { model: "gemini-helium-medium" }), "model_unavailable");
   expect(resolveModelForAccount(store.get("B", "v1")!, { model: "gemini-helium-high" }).upstreamModel).toBe("gemini-4-helium-high");
   expect(resolveModelForAccount(store.get("A", "v1")!, { model: "gemini-common-high" }).upstreamModel).toBe("gemini-common-high");
@@ -126,12 +154,12 @@ test("M01 refreshes catalogs per account/project and isolates callable models wh
   );
   const modelsA = await host.models("A");
   const modelsB = await host.models("B");
-  expect(Object.keys(modelsA)).toContain("gemini-helium-medium");
+  expect(Object.keys(modelsA)).toContain("gemini-4-helium-medium");
   expect(Object.keys(modelsA)).toContain("gemini-common-high");
-  expect(Object.keys(modelsA)).not.toContain("gemini-4-helium-high");
+  expect(Object.keys(modelsA)).not.toContain("gemini-helium-high");
   expect(Object.keys(modelsB)).toContain("gemini-4-helium-high");
   expect(Object.keys(modelsB)).toContain("gemini-common-high");
-  expect(Object.keys(modelsB)).not.toContain("gemini-helium-medium");
+  expect(Object.keys(modelsB)).not.toContain("gemini-4-helium-medium");
   expect(modelsA["gemini-common-high"].name).toBe(modelsB["gemini-common-high"].name);
   const callsBeforeRefresh = host.upstream.modelsCalls.length;
   await host.models("A", { refresh: true });
@@ -433,7 +461,7 @@ test("M05 keeps the same-identity catalog stale on timeout and clears it on a va
   const stale = store.get("A", "v1");
   expect(stale).toBeDefined();
   expect(stale?.stale).toBe(true);
-  expect(Object.keys(store.publishForAccount("A", "v1"))).toContain("gemini-helium-high");
+  expect(Object.keys(store.publishForAccount("A", "v1"))).toContain("gemini-4-helium-high");
   expect(store.get("A", "v2")).toBeUndefined();
   const empty = await store.refresh(
     { id: "A", project: "project-A", authVersion: "v1" },
@@ -468,7 +496,7 @@ test("M05 keeps the same-identity catalog stale on timeout and clears it on a va
   timeoutHost.upstream.setModelsHandler("A", undefined);
   timeoutHost.upstream.setModelsResponse("A", availableModelsRaw(["gemini-helium-high"]));
   const recovered = await withTimeout(timeoutHost.models("A"), 1000, "catalog recovery");
-  expect(Object.keys(recovered)).toContain("gemini-helium-high");
+  expect(Object.keys(recovered)).toContain("gemini-4-helium-high");
 
   const redirectHost = await createFakeHost();
   redirectHost.upstream.setModelsError("A", { status: 307, headers: { location: "https://evil.example/models" } });

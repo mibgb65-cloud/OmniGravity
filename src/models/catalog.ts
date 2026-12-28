@@ -1,4 +1,5 @@
 import { failure, isPluginError } from "../errors";
+import { publicModelId } from "./naming";
 import type { AccountCatalog, ModelEntry, PublishedModel, RoutableModel } from "../types";
 
 export interface ParseCatalogOptions {
@@ -33,7 +34,7 @@ const GEMINI_CONTEXT_WINDOW = 512 * 1024;
 const ANTIGRAVITY_EFFORT_GROUPS: Readonly<Record<string, readonly string[]>> = {
   "gemini-4-neon": ["low", "medium", "high", "xhigh"],
   "gemini-4-hydrogen": ["low", "medium", "high", "xhigh"],
-  "gemini-helium": ["low", "medium", "high", "xhigh"],
+  "gemini-4-helium": ["low", "medium", "high", "xhigh"],
   "gemini-4-carbon": ["low", "medium", "high"],
   "gemini-4-argon": ["low", "medium", "high"],
   "gemini-3.8-flash": ["low", "medium", "high"],
@@ -69,29 +70,17 @@ function isChatModel(id: string, entry: Record<string, unknown>): boolean {
   return true;
 }
 
-function shouldHideGroupedGeminiBase(
-  id: string,
-  entries: Record<string, Record<string, unknown>>,
-): boolean {
-  if (!ANTIGRAVITY_EFFORT_GROUPS[id]) return false;
-  return groupedGeminiEffortLevels(id, entries) !== undefined;
-}
-
 function groupedGeminiEffortLevels(
   id: string,
-  entries: Record<string, Record<string, unknown>>,
+  visible: Set<string>,
 ): string[] | undefined {
   const baseId = Object.keys(ANTIGRAVITY_EFFORT_GROUPS).find(
-    (candidate) => id === candidate || id.startsWith(`${candidate}-`),
+    (candidate) => id === candidate || ANTIGRAVITY_EFFORT_GROUPS[candidate].some(level => id === `${candidate}-${level}`),
   );
   if (!baseId) return undefined;
   const levels = ANTIGRAVITY_EFFORT_GROUPS[baseId];
-  const availableLevels = levels.filter((level) => {
-    const variantId = `${baseId}-${level}`;
-    const variant = entries[variantId];
-    return variant !== undefined && isChatModel(variantId, variant);
-  });
-  return availableLevels.length >= 2 ? [...availableLevels] : undefined;
+  const availableLevels = levels.filter(level => visible.has(`${baseId}-${level}`));
+  return availableLevels.length >= 2 ? availableLevels : undefined;
 }
 
 function familyOf(id: string): string {
@@ -141,6 +130,7 @@ export function parseAvailableModels(raw: unknown, options: ParseCatalogOptions 
   }
 
   const routable: Record<string, RoutableModel> = Object.create(null);
+  const visible = new Set(selectedOrder.filter(id => isChatModel(id, entries[id])).map(publicModelId));
   const publishedOrder = [...selectedOrder];
   for (const id of modelIds) {
     const entry = entries[id];
@@ -151,7 +141,7 @@ export function parseAvailableModels(raw: unknown, options: ParseCatalogOptions 
     const rawName = typeof entry.displayName === "string" ? entry.displayName.trim() : "";
     const role = ORCHESTRATOR_NAMES.get(id);
     const name = rawName && rawName !== id ? rawName : role ?? id;
-    const reasoningLevels = groupedGeminiEffortLevels(id, entries);
+    const reasoningLevels = selected ? groupedGeminiEffortLevels(publicModelId(id), visible) : undefined;
     routable[id] = {
       id,
       name,
@@ -173,7 +163,7 @@ export function parseAvailableModels(raw: unknown, options: ParseCatalogOptions 
     if (!model) continue;
     // 有两个以上档位时，不把裸基础 ID 与档位一起交给 Antigravity；
     // 否则 `agy acp` 会取消分组，Kettu 只能显示“当前模型不支持”。
-    if (shouldHideGroupedGeminiBase(id, entries)) continue;
+    if (Object.hasOwn(ANTIGRAVITY_EFFORT_GROUPS, publicModelId(id)) && model.reasoningLevels) continue;
     const selected = selectedSet.has(id);
     published.push({ id, name: model.name, family: model.family, selected });
   }
@@ -271,9 +261,13 @@ export class CatalogStore {
       const entry = Object.prototype.hasOwnProperty.call(catalog.routable, published.id)
         ? catalog.routable[published.id]
         : undefined;
-      models[published.id] = {
-        id: published.id,
-        name: entry?.name ?? published.name,
+      const id = publicModelId(published.id);
+      // 两种拼法并存时，原生新 ID 的元数据优先，与精确路由保持一致。
+      if (id !== published.id && models[id]) continue;
+      const name = entry?.name ?? published.name;
+      models[id] = {
+        id,
+        name: name === published.id ? id : name,
         ...(entry?.contextWindow !== undefined ? { contextWindow: entry.contextWindow } : {}),
         ...(entry?.limit !== undefined ? { limit: entry.limit } : {}),
         ...(entry?.reasoning !== undefined ? { reasoning: entry.reasoning } : {}),

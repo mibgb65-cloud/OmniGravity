@@ -6,6 +6,11 @@ export const HELIUM_SPELLINGS: Record<string, string> = {
   "gemini-4-helium": "gemini-helium",
 };
 
+// 仅规范对外目录和额度关联。上游解析仍按原始账号目录精确匹配，再尝试同档别名。
+export function publicModelId(id: string): string {
+  return id.replace(/^gemini-helium(?=$|-(?:low|medium|high|xhigh)$)/, "gemini-4-helium");
+}
+
 export const DEFAULT_EFFORT_ORDER = ["high", "medium", "low", "minimal", "xhigh", "ultra"] as const;
 
 export const KNOWN_EFFORTS = new Set<string>([
@@ -168,7 +173,9 @@ export function resolveModelForAccount(catalog: AccountCatalog, request: ModelRe
 
   for (const variant of variants) {
     const bareCandidate = `${variant}${suffix}`;
-    const bareEntry = selectableEntry(catalog, bareCandidate, selectable);
+    // 已选基础型号会因多档分组从 published 隐藏，别名仍应命中真实基础 ID。
+    const bareEntry = routableEntry(catalog, bareCandidate);
+    if (!selectable.has(bareCandidate) && !bareEntry?.reasoningLevels) continue;
     if (bareEntry) {
       return {
         requestedModel: model,

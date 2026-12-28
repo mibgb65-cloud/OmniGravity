@@ -15,7 +15,7 @@ import type { ExistingAuthorization } from "./auth/oauth";
 import { importAuthorization, isAccountEmail, parseImportEntries } from "./auth/import";
 import { REQUIRED_SCOPES } from "./auth/permissions";
 import { CatalogStore } from "./models/catalog";
-import { resolveModelForAccount } from "./models/naming";
+import { publicModelId, resolveModelForAccount } from "./models/naming";
 import { groupForModel, QuotaStore, toUsageResult } from "./quota/quota";
 import { CooldownStore } from "./routing/cooldown";
 import { parseRetryAfter } from "./routing/retry_after";
@@ -721,6 +721,8 @@ export const OmniGravityPlugin = async (input: MagpiePluginInput = {}, options?:
         if (!groupName) continue;
         if (!modelsByGroup[groupName]) modelsByGroup[groupName] = [];
         if (!modelsByGroup[groupName].includes(modelId)) modelsByGroup[groupName].push(modelId);
+        const alias = publicModelId(modelId);
+        if (alias !== modelId && !modelsByGroup[groupName].includes(alias)) modelsByGroup[groupName].push(alias);
       }
     }
     return {

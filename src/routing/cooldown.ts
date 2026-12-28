@@ -1,3 +1,5 @@
+import { publicModelId } from "../models/naming";
+
 export interface CooldownEntry {
   accountId: string;
   authVersion: string;
@@ -7,7 +9,7 @@ export interface CooldownEntry {
 }
 
 function keyOf(accountId: string, model: string): string {
-  return `${accountId}|${model}`;
+  return `${accountId}|${publicModelId(model)}`;
 }
 
 export class CooldownStore {
@@ -15,7 +17,7 @@ export class CooldownStore {
 
   constructor(initial?: CooldownEntry[]) {
     for (const entry of initial ?? []) {
-      this.entries.set(keyOf(entry.accountId, entry.model), { ...entry });
+      this.set(entry);
     }
   }
 

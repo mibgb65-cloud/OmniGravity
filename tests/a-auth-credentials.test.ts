@@ -1396,7 +1396,7 @@ test("A14 invalidates a signed-out account's credential, catalog, quota, cooldow
   expect(newAuth.authVersion).not.toBe(oldAuth.authVersion);
   expect(newAuth.credentialRef).not.toBe(oldAuth.credentialRef);
   const modelsAfter = await host.models(newSlot!);
-  expect(Object.keys(modelsAfter)).toContain("gemini-helium-high");
+  expect(Object.keys(modelsAfter)).toContain("gemini-4-helium-high");
   expect(Object.keys(modelsAfter)).not.toContain("gemini-old-only");
   const oldLoaderAfter = await failedText(() =>
     oldLoader.fetch("https://omnigravity.invalid/v1/chat/completions", {

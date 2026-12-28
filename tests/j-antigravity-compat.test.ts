@@ -314,15 +314,17 @@ test("J07 Magpie 无调用方探测：15 个 Gemini 档位保留原型号，不�
       .map(level => `${base}-${level}`),
   );
   host.upstream.setModelsResponse("A", availableModelsRaw(models));
-  expect(Object.keys(await host.models("A"))).toEqual(models);
+  const listing = await host.models("A");
+  expect(Object.keys(listing)).toEqual(models.map(id => id.replace("gemini-helium-", "gemini-4-helium-")));
   expect(host.upstream.generateCalls).toHaveLength(0);
-  for (const model of models) {
+  for (const upstream of models) {
+    const model = upstream.replace("gemini-helium-", "gemini-4-helium-");
     const response = await host.chat("A", {
       model, messages: [{ role: "user", content: "hi" }], max_tokens: 16,
     }, { sessionID: "", headers: { "x-magpie-fallback": "1" } });
     expect(response.status).toBe(200);
     const sent = host.upstream.generateCalls.at(-1)!;
-    expect(sent.envelope?.model).toBe(model);
+    expect(sent.envelope?.model).toBe(upstream);
     expect(sent.request?.generationConfig).toBeUndefined();
   }
   expect(host.upstream.generateCalls).toHaveLength(15);
