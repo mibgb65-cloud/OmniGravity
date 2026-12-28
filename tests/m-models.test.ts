@@ -59,6 +59,7 @@ test("M00 hides Gemini base IDs when Antigravity effort variants are available",
   expect(published).toHaveProperty("gemini-4-neon-high");
   expect(published).toHaveProperty("gemini-4-carbon-medium");
   expect(published["gemini-4-neon-high"]?.contextWindow).toBe(512 * 1024);
+  expect(published["gemini-4-neon-high"]?.limit?.context).toBe(512 * 1024);
   expect(published["gemini-4-neon-high"]?.reasoning).toBe(true);
   expect(published["gemini-4-neon-high"]?.reasoningLevels).toEqual(["low", "medium", "high", "xhigh"]);
 
@@ -287,7 +288,7 @@ test("M02 publishes only supported selected chat models without synthetic bases"
   expect(catalog.published.some((model) => model.id === "claude-sonnet-4")).toBe(false);
   expect(Object.keys(catalog.routable).sort()).toEqual(["gemini-2.5-pro", "gemini-helium-high"]);
   const entry = catalog.routable["gemini-helium-high"];
-  expect(entry.limit).toBeUndefined();
+  expect(entry.limit?.context).toBe(512 * 1024);
   expect(entry.reasoning).toBeUndefined();
   expect(entry.tool_call).toBeUndefined();
 });

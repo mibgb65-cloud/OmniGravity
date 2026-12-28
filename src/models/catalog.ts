@@ -156,7 +156,12 @@ export function parseAvailableModels(raw: unknown, options: ParseCatalogOptions 
       id,
       name,
       family,
-      ...(family === "gemini" ? { contextWindow: GEMINI_CONTEXT_WINDOW } : {}),
+      ...(family === "gemini"
+        ? {
+            contextWindow: GEMINI_CONTEXT_WINDOW,
+            limit: { context: GEMINI_CONTEXT_WINDOW, output: 0 },
+          }
+        : {}),
       ...(reasoningLevels ? { reasoning: true, reasoningLevels } : {}),
     };
     if (role && !selected) publishedOrder.push(id);
@@ -270,6 +275,7 @@ export class CatalogStore {
         id: published.id,
         name: entry?.name ?? published.name,
         ...(entry?.contextWindow !== undefined ? { contextWindow: entry.contextWindow } : {}),
+        ...(entry?.limit !== undefined ? { limit: entry.limit } : {}),
         ...(entry?.reasoning !== undefined ? { reasoning: entry.reasoning } : {}),
         ...(entry?.reasoningLevels ? { reasoningLevels: [...entry.reasoningLevels] } : {}),
       };
