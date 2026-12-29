@@ -1222,6 +1222,12 @@ function groupedGeminiEffortLevels(id, visible) {
   const availableLevels = levels.filter((level) => visible.has(`${baseId}-${level}`));
   return availableLevels.length >= 2 ? availableLevels : undefined;
 }
+function groupedDisplayName(id, name) {
+  const suffix = name.match(/\s*\((low|medium|high|xhigh)\)$/i);
+  if (!suffix || !id.endsWith(`-${suffix[1].toLowerCase()}`))
+    return name;
+  return name.slice(0, suffix.index).trim() || name;
+}
 function familyOf(id) {
   if (id.startsWith("claude-"))
     return "claude";
@@ -1406,7 +1412,7 @@ class CatalogStore {
       const name = entry?.name ?? published.name;
       models[id] = {
         id,
-        name: name === published.id ? id : name,
+        name: name === published.id ? id : entry?.reasoningLevels ? groupedDisplayName(id, name) : name,
         ...entry?.contextWindow !== undefined ? { contextWindow: entry.contextWindow } : {},
         ...entry?.limit !== undefined ? { limit: entry.limit } : {},
         ...entry?.reasoning !== undefined ? { reasoning: entry.reasoning } : {},
