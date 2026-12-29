@@ -63,6 +63,8 @@ docker restart <container>
 
 ### Gemini 档位与 Antigravity 思考程度
 
+0.1.12 起，多档 Gemini 的展示名会去掉与型号后缀对应的 `(Medium)` 等标记，以免与客户端单独显示的思考强度重复。完整 ID 不变。Antigravity 切档时可能仍发送旧的 `reasoning_effort`，因此以请求中命中的具体档位 ID 为准。未合并档位的客户端可通过完整 ID 区分同名条目。
+
 0.1.10 起，插件将 `gemini-helium` 及其 Low、Medium、High、XHigh 档位在对外目录中统一为 `gemini-4-helium` 系列。请求按账号映射回上游同档 ID，保留旧拼法的插件路由。升级后在 Kettu 同步模型，取消勾选已下架的旧条目及同系列无档位基础 ID，保留至少两个有效档位，再新建 Antigravity 会话。
 
 当账号目录同时返回某个 Gemini 基础 ID 和两个以上 `-low`、`-medium`、`-high`、
