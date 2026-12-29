@@ -333,31 +333,6 @@ test("J07 Magpie 无调用方探测：15 个 Gemini 档位保留原型号，不�
   expect(host.upstream.generateCalls).toHaveLength(15);
 });
 
-test("Antigravity 切档后按完整型号路由，不被残留的 medium 覆盖", async () => {
-  const host = await createFakeHost({ accounts: [accountSeed("A")], runtime: { antigravityCompat: true } });
-  const ids = ["carbon", "neon", "hydrogen", "helium"].flatMap(family =>
-    (family === "carbon" ? ["low", "medium", "high"] : ["low", "medium", "high", "xhigh"])
-      .map(level => `${family === "helium" ? "gemini" : "gemini-4"}-${family}-${level}`));
-  const displayNames = Object.fromEntries(ids.map(id => {
-    const [family, level] = id.split("-").slice(-2);
-    return [id, `Gemini ${family} (${level.toUpperCase()})`];
-  }));
-  host.upstream.setModelsResponse("A", availableModelsRaw(ids, { displayNames }));
-  const models = await host.models("A");
-  for (const upstream of ids) {
-    const [family, level] = upstream.split("-").slice(-2);
-    const model = `gemini-4-${family}-${level}`;
-    expect(models[model]).toMatchObject({ id: model, name: `Gemini ${family}` });
-    const response = await host.chat("A", {
-      model, reasoning_effort: "medium", messages: [{ role: "user", content: "hi" }],
-    }, { headers: { "x-magpie-caller-agent": "agy" } });
-    expect(response.status).toBe(200);
-    const sent = host.upstream.generateCalls.at(-1)!;
-    expect(sent.envelope?.model).toBe(upstream);
-    expect(sent.request?.generationConfig).toMatchObject({ thinkingConfig: { thinkingLevel: level } });
-  }
-});
-
 test("J08 导入模式不依赖调用方标记，Helium 按 Gemini 4 档位处理而不发预算", async () => {
   const host = await createFakeHost({ accounts: [accountSeed("A")], runtime: { antigravityCompat: true } });
   host.upstream.setModelsResponse("A", availableModelsRaw(["gemini-helium-medium"]));

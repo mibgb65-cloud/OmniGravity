@@ -84,13 +84,6 @@ function groupedGeminiEffortLevels(
   return availableLevels.length >= 2 ? availableLevels : undefined;
 }
 
-// Kettu 会另行显示当前思考强度，代表型号的静态档位不能作为组名的一部分。
-function groupedDisplayName(id: string, name: string): string {
-  const suffix = name.match(/\s*\((low|medium|high|xhigh)\)$/i);
-  if (!suffix || !id.endsWith(`-${suffix[1].toLowerCase()}`)) return name;
-  return name.slice(0, suffix.index).trim() || name;
-}
-
 function familyOf(id: string): string {
   if (id.startsWith("claude-")) return "claude";
   if (id.startsWith("gpt-oss-")) return "gpt-oss";
@@ -275,7 +268,7 @@ export class CatalogStore {
       const name = entry?.name ?? published.name;
       models[id] = {
         id,
-        name: name === published.id ? id : entry?.reasoningLevels ? groupedDisplayName(id, name) : name,
+        name: name === published.id ? id : name,
         ...(entry?.contextWindow !== undefined ? { contextWindow: entry.contextWindow } : {}),
         ...(entry?.limit !== undefined ? { limit: entry.limit } : {}),
         ...(entry?.reasoning !== undefined ? { reasoning: entry.reasoning } : {}),
